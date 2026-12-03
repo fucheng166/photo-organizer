@@ -1,0 +1,78 @@
+# 项目分类规则样例：输电线路基础工程。
+# 实际分类由用户提供后替换。
+# name: 分类名（归档目录名）
+# hint: 给模型的画面判断要点（越具体越准）
+# aliases: 用户历史文件夹中可能出现的其他叫法，用于把人工分类结果对齐到标准分类
+
+project_name: 示例输电线路工程
+categories:
+  - name: 原始地貌
+    hint: 施工前的自然地貌、植被、未开挖场地
+    aliases: [地貌, 原地貌, 施工前]
+  - name: 测量放线
+    hint: 全站仪/RTK/经纬仪、标桩、拉线、白灰线
+    aliases: [测量, 放线, 分坑]
+  - name: 基坑开挖
+    hint: 挖掘机作业、人工掏挖、开挖中的坑体、出土
+    aliases: [开挖, 基础开挖]
+  - name: 基坑验槽
+    hint: 开挖完成的坑底、尺量坑深坑宽、验槽人员检查
+    aliases: [验槽]
+  - name: 垫层施工
+    hint: 坑底浇筑薄层混凝土垫层
+    aliases: [垫层]
+  - name: 钢筋加工
+    hint: 钢筋棚、切断/弯曲机、成型钢筋堆放
+    aliases: []
+  - name: 钢筋安装
+    hint: 坑内绑扎钢筋笼、主筋箍筋、钢筋间距检查
+    aliases: [钢筋绑扎, 钢筋笼]
+  - name: 地脚螺栓安装
+    hint: 地脚螺栓、螺栓定位模板/样架、根开测量
+    aliases: [地脚螺栓, 螺栓安装]
+  - name: 模板安装
+    hint: 立柱/承台模板支设、模板加固、对拉
+    aliases: [支模, 模板]
+  - name: 混凝土浇筑
+    hint: 罐车/溜槽/泵车下料、混凝土入模
+    aliases: [浇筑, 混凝土施工]
+  - name: 混凝土振捣
+    hint: 插入式振捣棒作业
+    aliases: [振捣]
+  - name: 坍落度检测
+    hint: 坍落度筒、钢尺测量坍落度
+    aliases: [坍落度]
+  - name: 混凝土试块制作
+    hint: 试模、试块制作与标识
+    aliases: [试块, 试块制作]
+  - name: 混凝土养护
+    hint: 覆盖薄膜/土工布、洒水养护
+    aliases: [养护]
+  - name: 模板拆除
+    hint: 拆模过程、拆下的模板
+    aliases: [拆模]
+  - name: 基础外观检查
+    hint: 拆模后基础立柱外观、表面质量
+    aliases: [外观检查]
+  - name: 基础尺寸检查
+    hint: 尺量立柱断面、根开、螺栓露出高度
+    aliases: [尺寸检查]
+  - name: 基础回填
+    hint: 分层回填土、夯实
+    aliases: [回填]
+  - name: 接地施工
+    hint: 接地沟开挖、接地圆钢/扁钢敷设、焊接、接地电阻测量
+    aliases: [接地]
+  - name: 安全文明施工
+    hint: 安全围栏、警示牌、班前会、安全交底、劳保穿戴专项照片
+    aliases: [安全文明, 安全]
+  - name: 非施工照片
+    hint: 与施工无关：截图、文件翻拍、人员合影、风景、误拍
+    aliases: [无关, 非施工]
+  - name: 其他施工影像
+    hint: 属于施工但不在以上分类中
+    aliases: [其他]
+
+# 兜底分类：模型输出不在列表中时归入此类并标记复核
+fallback_category: 其他施工影像
+non_construction_category: 非施工照片

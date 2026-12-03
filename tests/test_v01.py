@@ -1,0 +1,212 @@
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+import yaml
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+from photo_sorter.budget import BudgetExceeded, BudgetGuard  # noqa: E402
+from photo_sorter.config import load_categories, load_settings  # noqa: E402
+from photo_sorter.dataset import export_label_template, import_labels, scan_dataset  # noqa: E402
+from photo_sorter.evaluate import evaluate, norm_date, norm_tower, field_match  # noqa: E402
+from photo_sorter.imageprep import estimate_image_tokens, prepare_image, sha256_file  # noqa: E402
+from photo_sorter.runner import run_recognition  # noqa: E402
+from photo_sorter.store import Store  # noqa: E402
+from photo_sorter.vlm import (ApiError, MockClient, OpenAICompatClient, extract_json,  # noqa: E402
+                              normalize_result)
+from synthetic import make_dataset  # noqa: E402
+
+
+@pytest.fixture
+def env(tmp_path):
+    raw = yaml.safe_load((ROOT / "config/settings.example.yaml").read_text(encoding="utf-8"))
+    raw["work_dir"] = str(tmp_path / "work")
+    raw["api"]["max_retries"] = 1
+    sp = tmp_path / "settings.yaml"
+    sp.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+    settings = load_settings(sp)
+    rules = load_categories()
+    store = Store(settings.work_dir / "v01.db")
+    photos_dir = make_dataset(tmp_path / "photos")
+    yield settings, rules, store, photos_dir
+    store.close()
+
+
+def snapshot(d: Path):
+    return {p: (p.stat().st_mtime_ns, sha256_file(p)) for p in d.rglob("*") if p.is_file()}
+
+
+def test_category_alias(env):
+    _, rules, _, _ = env
+    assert rules.canonical("养护") == "混凝土养护"
+    assert rules.canonical("03-混凝土浇筑") == "混凝土浇筑"
+    assert rules.canonical("神秘文件夹") is None
+
+
+def test_prepare_image_readonly_and_rotation(env):
+    _, _, _, d = env
+    before = snapshot(d)
+    p = next(d.rglob("IMG_*_1.jpg"))   # orientation=6
+    with Image.open(p) as im:
+        w, h = im.size
+    img = prepare_image(p, max_side=1280)
+    assert max(img.upload_size) <= 1280
+    # 旋转 90° 后宽高互换
+    assert (img.upload_size[0] > img.upload_size[1]) == (h > w)
+    up = Image.open(__import__("io").BytesIO(img.jpeg_bytes))
+    assert not up.getexif()            # 上传副本不含 EXIF
+    assert snapshot(d) == before       # 原图未被修改
+
+
+def test_heic(env):
+    _, _, _, d = env
+    heic = list(d.rglob("*.heic"))
+    if not heic:
+        pytest.skip("无 HEIC 支持")
+    assert prepare_image(heic[0]).upload_size == (800, 600)
+
+
+def test_scan_and_labels(env, tmp_path):
+    settings, rules, store, d = env
+    r = scan_dataset(d, "t", rules, store, 0.3)
+    assert r["stats"]["duplicate"] == 1
+    assert r["stats"]["unreadable"] == 1
+    assert "神秘文件夹" in r["unknown_folders"]
+    photos = store.photos("t")
+    assert {p["split"] for p in photos} <= {"dev", "holdout"}
+    # 无 EXIF 的照片不得填入时间
+    assert any(p["exif_time"] is None for p in photos)
+    assert any(p["exif_time"] == "2026-11-10 09:00:00" for p in photos)
+    xl = export_label_template(store, "t", tmp_path / "l.xlsx")
+    from openpyxl import load_workbook
+    wb = load_workbook(xl)
+    ws = wb.active
+    for row in ws.iter_rows(min_row=2):
+        if row[2].value == "神秘文件夹":
+            row[3].value = "其他施工影像"
+        row[4].value = "C线"
+        row[5].value = "C001"
+    wb.save(xl)
+    res = import_labels(store, "t", xl, rules)
+    assert res["updated"] == len(photos)
+    assert all(p["label_category"] for p in store.photos("t"))
+
+
+def test_normalize_result(env):
+    _, rules, _, _ = env
+    r = normalize_result({"primary": "胡乱分类", "watermark": {"present": False, "line": "无"},
+                          "is_construction": True}, rules)
+    assert r["primary"] == "其他施工影像" and r["need_review"]
+    assert r["watermark"]["line"] is None
+    r = normalize_result({"primary": "钢筋安装", "secondary": ["钢筋安装", "模板", "xx"],
+                          "watermark": {"present": True, "text": "C线|C012"},
+                          "conflict": False, "need_review": False}, rules)
+    assert r["primary"] == "钢筋安装" and r["secondary"] == ["模板安装"]
+    assert not r["need_review"]          # 缺字段不触发分类复核
+    assert r["missing_fields"] == ["线路", "塔号", "拍摄时间"]
+
+
+def test_extract_json():
+    assert extract_json('```json\n{"a": 1}\n```')["a"] == 1
+    assert extract_json('结果如下：{"a": {"b": 2}} 完毕')["a"]["b"] == 2
+
+
+def test_norms():
+    assert norm_tower("C012") == norm_tower("c12#") == norm_tower("C12号塔") == "c12"
+    assert norm_date("2026年12月3日 10:20") == "2026-12-03"
+    assert norm_date("2026:12:03 10:20:00") == "2026-12-03"
+    assert field_match("line", "C线", "220kV某某C线路")
+    assert not field_match("tower", "C12", None)
+
+
+def test_budget_guard(env):
+    _, _, store, _ = env
+    g = BudgetGuard(store, task_limit=0.05, monthly_limit=50, per_call_estimate=0.02)
+    g.reserve(); g.settle(0.02)
+    g.reserve(); g.settle(0.02)
+    with pytest.raises(BudgetExceeded):
+        g.reserve()
+    store.log_call("x", "m", "s", 1, 1, 49.99, True)
+    g2 = BudgetGuard(store, task_limit=10, monthly_limit=50, per_call_estimate=0.02)
+    with pytest.raises(BudgetExceeded):
+        g2.reserve()
+
+
+def test_token_estimate():
+    assert estimate_image_tokens(4000, 3000, 1280, 32) == 40 * 30 + 2
+
+
+def test_end_to_end_mock(env):
+    settings, rules, store, d = env
+    before = snapshot(d)
+    scan_dataset(d, "t", rules, store, 0.3)
+    photos = [p for p in store.photos("t") if not (p["note"] or "").startswith("无法读取")]
+    client = MockClient(rules)
+    truth = {p["sha256"]: {"category": p["label_category"]} for p in photos}
+    client.oracle = truth.get
+    model = settings.model("plus")
+    rep = run_recognition(photos, model, settings, rules, store, client, mock=True,
+                          progress=lambda *a: None)
+    n_unique = len({p["sha256"] for p in photos})
+    assert rep.done == n_unique and rep.failed == 0
+    # 再次运行全部命中缓存
+    rep2 = run_recognition(photos, model, settings, rules, store, client, mock=True,
+                           progress=lambda *a: None)
+    assert rep2.done == 0 and rep2.skipped_cached == n_unique
+    assert store.month_spent() == 0  # 模拟调用不计入真实预算
+    out = evaluate(store, "t", model.name, settings.image["max_side"],
+                   settings.work_dir / "reports")
+    assert out["xlsx"].exists() and out["md"].exists()
+    assert out["summary"]["全部"]["已识别"] == len(photos)
+    assert snapshot(d) == before
+
+
+def test_task_budget_stops(env):
+    settings, rules, store, d = env
+    scan_dataset(d, "t", rules, store, 0.3)
+    photos = [p for p in store.photos("t") if not (p["note"] or "").startswith("无法读取")]
+    settings.budget["task_limit_yuan"] = 0.0001
+    client = MockClient(rules)
+    rep = run_recognition(photos, settings.model("plus"), settings, rules, store, client,
+                          mock=True, progress=lambda *a: None)
+    assert rep.stopped_reason and "预算" in rep.stopped_reason
+    assert rep.done == 0
+
+
+def test_real_client_with_fake_server(env, monkeypatch):
+    """用 httpx MockTransport 模拟百炼接口：验证请求格式、usage 解析、401 不重试、500 重试。"""
+    settings, rules, _, d = env
+    calls = []
+
+    def handler(req: httpx.Request):
+        calls.append(req)
+        body = json.loads(req.content)
+        assert req.headers["authorization"] == "Bearer sk-test"
+        assert body["messages"][1]["content"][0]["image_url"]["url"].startswith("data:image/jpeg")
+        if len(calls) == 1:
+            return httpx.Response(500, json={"error": {"message": "busy"}})
+        return httpx.Response(200, json={
+            "id": "req1", "choices": [{"message": {"content": '{"primary": "基坑开挖"}'}}],
+            "usage": {"prompt_tokens": 1234, "completion_tokens": 56}})
+
+    c = OpenAICompatClient("https://x/v1", "sk-test", max_retries=2)
+    c._http = httpx.Client(transport=httpx.MockTransport(handler),
+                           headers={"Authorization": "Bearer sk-test"})
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    from photo_sorter.prompt import build_messages
+    img = prepare_image(next(d.rglob("*.jpg")))
+    r = c.chat(settings.model("plus"), build_messages(rules, img.data_url(), None, None))
+    assert (r.input_tokens, r.output_tokens) == (1234, 56) and len(calls) == 2
+
+    c._http = httpx.Client(transport=httpx.MockTransport(
+        lambda req: httpx.Response(401, json={"error": {"message": "bad key"}})))
+    with pytest.raises(ApiError) as ei:
+        c.chat(settings.model("plus"), [])
+    assert "401" in str(ei.value) and not ei.value.retryable

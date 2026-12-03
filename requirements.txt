@@ -1,0 +1,7 @@
+# V0.1 依赖
+pillow>=10.0        # 图片读取、方向修正、压缩副本
+pillow-heif>=0.16   # HEIC 支持
+httpx>=0.27         # API 请求
+PyYAML>=6.0         # 配置
+openpyxl>=3.1       # 标注模板与报告 Excel
+pytest>=8.0         # 测试

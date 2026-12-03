@@ -1,0 +1,49 @@
+# V0.1 配置样例。复制为 config/settings.yaml 后修改（settings.yaml 已被 git 忽略）。
+# API 密钥不要写在这里！请设置环境变量：
+#   Windows PowerShell:  $env:DASHSCOPE_API_KEY="sk-xxx"
+#   Windows 永久设置:    setx DASHSCOPE_API_KEY "sk-xxx"
+
+work_dir: data/work            # 数据库、上传副本、报告等派生文件位置（不会写入原始照片目录）
+
+api:
+  base_url: https://dashscope.aliyuncs.com/compatible-mode/v1   # 百炼 OpenAI 兼容接口
+  api_key_env: DASHSCOPE_API_KEY
+  timeout_s: 90
+  max_retries: 3
+  concurrency: 3               # 并发请求数
+  use_json_mode: true          # 请求 response_format=json_object；模型不支持时改为 false
+
+# 模型档案。价格单位：元 / 百万 Token。
+# !!! 价格为开发时参考值，使用前请在阿里云百炼「模型价格」页面核实并修改 !!!
+# image_patch_px：每个图像 Token 对应的像素边长（Qwen2.5-VL 为 28，Qwen3-VL 为 32），仅用于事前估算。
+models:
+  flash:
+    name: qwen3-vl-flash
+    price_input: 0.15          # 需核实
+    price_output: 1.5          # 需核实
+    image_patch_px: 32
+  plus:
+    name: qwen3-vl-plus
+    price_input: 1.0           # 参考：≤32K 输入档 1 元/百万（需核实）
+    price_output: 10.0         # 参考：≤32K 输入档 10 元/百万（需核实）
+    image_patch_px: 32
+  max:
+    name: qwen-vl-max
+    price_input: 1.6           # 需核实
+    price_output: 4.0          # 需核实
+    image_patch_px: 28
+
+default_model: plus            # 首轮识别使用的档案
+review_model: max              # 疑难照片复核使用的档案（escalate 命令）
+
+image:
+  max_side: 1280               # 上传副本最长边像素。越大越清晰也越贵；V0.1 用于对比测试
+  jpeg_quality: 85
+
+budget:
+  task_limit_yuan: 10.0        # 单次任务预算上限
+  monthly_limit_yuan: 50.0     # 每月预算上限（初期测试预算 50 元）
+  est_output_tokens: 400       # 事前估算用的每张输出 Token 数
+
+dataset:
+  holdout_ratio: 0.3           # 独立验证集比例（不参与提示词调整）
