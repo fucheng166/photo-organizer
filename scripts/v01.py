@@ -9,6 +9,7 @@
   python scripts/v01.py run --name test1 --model plus --limit 20
   python scripts/v01.py escalate --name test1 --from plus --to max
   python scripts/v01.py report --name test1 --model plus
+  python scripts/v01.py compare --name test1 --split dev
   python scripts/v01.py spend
 """
 from __future__ import annotations
@@ -23,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from photo_sorter.config import load_categories, load_settings  # noqa: E402
 from photo_sorter.dataset import export_label_template, import_labels, scan_dataset  # noqa: E402
-from photo_sorter.evaluate import evaluate  # noqa: E402
+from photo_sorter.evaluate import compare, evaluate  # noqa: E402
 from photo_sorter.imageprep import prepare_image  # noqa: E402
 from photo_sorter.prompt import PROMPT_VERSION, build_messages  # noqa: E402
 from photo_sorter.runner import estimate, make_client, run_recognition  # noqa: E402
@@ -191,6 +192,22 @@ def cmd_report(args):
     print(f"Excel 明细：{r['xlsx']}")
 
 
+def cmd_compare(args):
+    settings, rules, store = ctx(args)
+    combos = None
+    if args.plan:
+        combos = []
+        for item in args.plan:
+            # 格式：模型档案@分辨率[+复核档案]，如 flash@1280+max
+            head, _, rv = item.partition("+")
+            mk, _, side = head.partition("@")
+            combos.append((settings.model(mk).name, int(side or settings.image["max_side"]),
+                           settings.model(rv).name if rv else None))
+    r = compare(store, args.name, settings.work_dir / "reports", combos, args.split)
+    print(r["md"].read_text(encoding="utf-8"))
+    print(f"Excel：{r['xlsx']}")
+
+
 def cmd_probe(args):
     """单张试调用，检查接口连通性和输出格式；会产生一次真实费用（mock 除外）。"""
     settings, rules, store = ctx(args)
@@ -282,6 +299,13 @@ def main(argv=None):
     p.add_argument("--max-side", type=int)
     p.add_argument("--review-model", help="合并复核模型结果（评估两级识别策略）")
     p.set_defaults(fn=cmd_report)
+
+    p = sub.add_parser("compare", help="多模型/分辨率方案对比（同一批照片）")
+    p.add_argument("--name", required=True)
+    p.add_argument("--split", choices=["dev", "holdout"])
+    p.add_argument("--plan", nargs="*",
+                   help="指定方案，如 flash@1024 plus@1280 flash@1280+max；默认对比全部已有结果")
+    p.set_defaults(fn=cmd_compare)
 
     p = sub.add_parser("probe", help="单张试调用")
     p.add_argument("image")

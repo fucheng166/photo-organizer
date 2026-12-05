@@ -210,3 +210,20 @@ def test_real_client_with_fake_server(env, monkeypatch):
     with pytest.raises(ApiError) as ei:
         c.chat(settings.model("plus"), [])
     assert "401" in str(ei.value) and not ei.value.retryable
+
+
+def test_compare_common_subset(env):
+    from photo_sorter.evaluate import compare
+    settings, rules, store, d = env
+    scan_dataset(d, "t", rules, store, 0.3)
+    photos = [p for p in store.photos("t") if not (p["note"] or "").startswith("无法读取")]
+    client = MockClient(rules)
+    client.oracle = {p["sha256"]: {"category": p["label_category"]} for p in photos}.get
+    q = lambda *a: None
+    run_recognition(photos, settings.model("flash"), settings, rules, store, client, True, q)
+    run_recognition(photos[:8], settings.model("plus"), settings, rules, store, client, True, q)
+    r = compare(store, "t", settings.work_dir / "reports")
+    assert len(r["rows"]) == 2
+    labeled8 = {p["rel_path"] for p in photos[:8] if p["label_category"]}
+    assert r["n_common"] == len(labeled8)      # 只在两方案共同识别的照片上对比
+    assert r["md"].exists() and r["xlsx"].exists()

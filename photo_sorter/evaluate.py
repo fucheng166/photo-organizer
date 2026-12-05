@@ -89,9 +89,12 @@ def _acc(n_ok, n):
     return f"{n_ok}/{n} = {n_ok / n:.1%}" if n else "—"
 
 
-def evaluate(store: Store, dataset: str, model: str, max_side: int, out_dir: Path,
-             review_model: str | None = None) -> dict:
+def analyze(store: Store, dataset: str, model: str, max_side: int,
+            review_model: str | None = None, only_paths: set[str] | None = None) -> dict:
+    """计算评估指标（不写文件）。only_paths 用于多方案对比时限定在同一批照片上。"""
     rows = _rows(store, dataset, model, max_side, review_model)
+    if only_paths is not None:
+        rows = [r for r in rows if r["rel_path"] in only_paths]
     details = []
     for r in rows:
         res = json.loads(r["result_json"]) if r["result_json"] else None
@@ -171,6 +174,15 @@ def evaluate(store: Store, dataset: str, model: str, max_side: int, out_dir: Pat
         "平均单张耗时(秒)": round(sum(lat) / len(lat), 2) if lat else None,
     }
 
+    return {"summary": summary, "cost": cost_info, "per_class": per_class,
+            "confusion": confusion, "details": details}
+
+
+def evaluate(store: Store, dataset: str, model: str, max_side: int, out_dir: Path,
+             review_model: str | None = None) -> dict:
+    a = analyze(store, dataset, model, max_side, review_model)
+    summary, cost_info = a["summary"], a["cost"]
+    per_class, confusion, details = a["per_class"], a["confusion"], a["details"]
     out_dir.mkdir(parents=True, exist_ok=True)
     tag = f"{dataset}_{model}{'+' + review_model if review_model else ''}_{max_side}px_{PROMPT_VERSION}"
     xlsx = out_dir / f"评估报告_{tag}.xlsx"
@@ -223,7 +235,8 @@ def _write_xlsx(path, summary, cost_info, per_class, confusion, details):
     ws = wb.create_sheet("明细")
     head = ["相对路径", "划分", "状态", "人工分类", "AI主分类", "正确", "辅助标签", "需复核",
             "复核原因", "冲突", "缺失字段", "有水印", "水印文字", "人工线路", "AI线路", "人工塔号", "AI塔号",
-            "人工日期", "AI日期", "日期来源", "画面描述", "分类依据", "费用(元)", "耗时(秒)"]
+            "人工日期", "AI日期", "日期来源", "画面描述", "分类依据", "费用(元)", "耗时(秒)",
+            "错误原因(人工填写)"]
     ws.append(head)
     red = PatternFill("solid", fgColor="FFC7CE")
     for d in details:
@@ -258,3 +271,71 @@ def _write_md(path, tag, summary, cost_info, per_class, confusion):
     L += ["", "## 主要混淆（人工 → AI）", ""]
     L += [f"- {t} → {p}：{n} 次" for (t, p), n in confusion.most_common(15)] or ["- 无"]
     path.write_text("\n".join(L) + "\n", encoding="utf-8")
+
+
+# ---------- 多方案对比 ----------
+
+def list_runs(store: Store, dataset: str) -> list[tuple[str, int]]:
+    """数据集中已有识别结果的（模型, 上传分辨率）组合（仅当前提示词版本）。"""
+    q = """SELECT r.model, r.max_side, COUNT(DISTINCT p.rel_path) n
+           FROM photos p JOIN results r ON r.sha256=p.sha256
+           WHERE p.dataset=? AND r.prompt_version=? AND r.status='ok'
+           GROUP BY r.model, r.max_side ORDER BY r.model, r.max_side"""
+    return [(r[0], r[1]) for r in store.conn.execute(q, (dataset, PROMPT_VERSION))]
+
+
+def _ok_paths(store, dataset, model, max_side):
+    return {r["rel_path"] for r in _rows(store, dataset, model, max_side)
+            if r["status"] == "ok" and r["label_category"]}
+
+
+COMPARE_KEYS = ["主分类准确率", "主或辅助标签命中率", "需复核比例", "免复核照片的准确率",
+                "线路识别准确率", "塔号识别准确率", "拍摄日期识别准确率"]
+
+
+def compare(store: Store, dataset: str, out_dir: Path,
+            combos: list[tuple[str, int, str | None]] | None = None,
+            split: str | None = None) -> dict:
+    """在所有方案都识别过的同一批照片上对比各（模型, 分辨率[, 复核模型]）方案。"""
+    if combos is None:
+        combos = [(m, s, None) for m, s in list_runs(store, dataset)]
+    if not combos:
+        raise ValueError("该数据集还没有识别结果")
+    common = None
+    for m, s, rv in combos:
+        ps = _ok_paths(store, dataset, m, s)
+        common = ps if common is None else common & ps
+    if split:
+        sp = {r["rel_path"] for r in store.photos(dataset, split)}
+        common &= sp
+    col = {"dev": "调试集dev", "holdout": "独立验证集holdout"}.get(split, "全部")
+    rows = []
+    for m, s, rv in combos:
+        a = analyze(store, dataset, m, s, rv, only_paths=common)
+        sm, c = a["summary"][col], a["cost"]
+        name = f"{m}{'+' + rv if rv else ''} @{s}px"
+        rows.append([name] + [sm[k] for k in COMPARE_KEYS]
+                    + [c["平均每张费用(元)"], c["每千张预计费用(元)"], c["平均单张耗时(秒)"]])
+    head = ["方案"] + COMPARE_KEYS + ["平均每张费用(元)", "每千张费用(元)", "平均耗时(秒)"]
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tag = f"{dataset}_{split or 'all'}_{PROMPT_VERSION}"
+    md = out_dir / f"方案对比_{tag}.md"
+    L = [f"# 方案对比：{dataset}（{col}，提示词 {PROMPT_VERSION}）", "",
+         f"对比照片数（所有方案都识别成功且有人工分类）：{len(common)}", "",
+         "| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    L += ["| " + " | ".join(str(x) for x in r) + " |" for r in rows]
+    L += ["", "注：费用为该批照片实际调用费用均值；带“+”的方案为首轮模型 + 复核模型的合并结果，费用为两轮之和。"]
+    md.write_text("\n".join(L) + "\n", encoding="utf-8")
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "方案对比"
+    ws.append(head)
+    for r in rows:
+        ws.append(r)
+    ws.column_dimensions["A"].width = 34
+    for c in ws[1]:
+        c.font = Font(bold=True)
+    xlsx = out_dir / f"方案对比_{tag}.xlsx"
+    wb.save(xlsx)
+    return {"n_common": len(common), "rows": rows, "head": head, "md": md, "xlsx": xlsx}

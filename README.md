@@ -4,7 +4,7 @@
 
 ## 安装（Windows）
 1. 安装 Python 3.10 及以上（安装时勾选 “Add python.exe to PATH”）。
-2. 在项目目录打开 PowerShell：
+2. 双击 `setup_windows.bat`（自动安装依赖、生成配置文件并自检），然后跳到第 4 步。手动安装则在项目目录打开 PowerShell：
 ```bash
 pip install -r requirements.txt
 ```
@@ -62,7 +62,19 @@ python scripts/v01.py escalate --name test1 --from flash --to max
 python scripts/v01.py report --name test1 --model flash --review-model max
 ```
 
-对比分辨率：任意命令加 `--max-side 1024`。查看累计费用：`python scripts/v01.py spend`。
+对比分辨率：任意命令加 `--max-side 1024`。
+
+多方案对比（只在所有方案都识别过的同一批照片上比较，保证公平）：
+```bash
+python scripts/v01.py compare --name test1 --split dev
+```
+```bash
+python scripts/v01.py compare --name test1 --split holdout --plan flash@1280 plus@1280 flash@1280+max
+```
+
+错误原因分析：在评估报告 Excel「明细」页筛选“正确=×”的行，对照画面描述和分类依据，在最后一列填写错误原因（如：水印误导、工序相近、画面不清、人工标注有误），便于汇总调整提示词。
+
+查看累计费用：`python scripts/v01.py spend`。
 
 不花钱试运行流程：`run`/`escalate`/`probe` 加 `--mock`（模拟结果，不代表真实准确率）。
 

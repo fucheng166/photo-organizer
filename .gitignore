@@ -6,3 +6,4 @@ config/settings.yaml
 *.db
 *.log
 .env
+*.zip
