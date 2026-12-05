@@ -37,7 +37,7 @@
 ## 技术约定
 - Python 3.10+（开发环境 3.13）；依赖见 `requirements.txt`，新增依赖需说明理由。
 - 目录：`photo_sorter/` 核心库（`gui_v01.py` 界面，`v01_flow.py` 测试流程），`run_app.py` 界面入口，`scripts/` 开发用命令行，`config/` 配置样例，`packaging/` 打包配置，`tests/` 测试，`data/`（git 忽略）运行数据。
-- 发布：推送 main 触发 GitHub Actions（Windows 上测试 + PyInstaller 打包）；推送 `v*` 标签发布到 Releases。版本号在 `photo_sorter/__init__.py`，发布前更新。
+- 发布：推送 main 触发 GitHub Actions（Windows 上测试 + PyInstaller 打包），并按 `photo_sorter/__init__.py` 的版本号自动创建/更新 Releases（同版本号会覆盖文件）。发新版前先改版本号。本环境无法直接推送 git 标签。
 - 界面改动后用 `QT_QPA_PLATFORM=offscreen` 截图检查。
 - 本地数据库 SQLite；配置 YAML；HTTP 用 httpx；图片 Pillow + pillow-heif。
 - 代码注释与文档用中文；标识符用英文。

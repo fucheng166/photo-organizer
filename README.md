@@ -43,4 +43,4 @@ python run_app.py
 ```bash
 python -m pytest -q
 ```
-推送到 main 后，GitHub Actions 会在 Windows 上运行测试并打包；推送 `v*` 标签时自动发布到 Releases。
+推送到 main 后，GitHub Actions 会在 Windows 上运行测试、打包，并按版本号自动发布到 Releases。

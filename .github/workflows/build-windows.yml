@@ -3,7 +3,6 @@ name: 打包 Windows 程序
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -43,16 +42,21 @@ jobs:
           Rename-Item dist/PhotoOrganizer $name
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name-windows.zip"
           "ZIP=dist/$name-windows.zip" >> $env:GITHUB_ENV
+          "VER=$ver" >> $env:GITHUB_ENV
 
       - uses: actions/upload-artifact@v4
         with:
           name: windows-app
           path: ${{ env.ZIP }}
 
-      - name: 发布到 Releases（打版本标签时）
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: 发布到 Releases（按版本号自动创建或更新）
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ env.VER }}
+          target_commitish: ${{ github.sha }}
+          name: 施工影像识别测试 v${{ env.VER }}
+          make_latest: true
           files: ${{ env.ZIP }}
           body: |
             下载下方的 zip 文件 → 解压 → 双击 PhotoOrganizer.exe。
