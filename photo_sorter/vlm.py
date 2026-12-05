@@ -177,11 +177,16 @@ class MockClient:
         self.rules = rules
         self.accuracy = accuracy
         self.oracle = None  # callable(sha256) -> dict(category=..., line=..., tower_no=..., date=...)
+        self.responder = None  # callable(sha256) -> dict：直接给出模拟输出（整理归档模式用）
 
     def close(self):
         pass
 
     def chat_for(self, sha256: str, model: ModelProfile, messages: list[dict]) -> ApiResponse:
+        if self.responder is not None:
+            text = json.dumps(self.responder(sha256), ensure_ascii=False)
+            return ApiResponse(content=text, input_tokens=2500, output_tokens=len(text) // 2,
+                               latency_s=0.01, request_id="mock")
         truth = self.oracle(sha256) if self.oracle else {}
         rnd = random.Random(sha256 + model.name)
         cat = truth.get("category") or self.rules.fallback_category

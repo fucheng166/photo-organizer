@@ -7,13 +7,34 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from typing import Callable
 
 from .budget import BudgetExceeded, BudgetGuard
 from .config import CategoryRules, ModelProfile, Settings
-from .imageprep import estimate_image_tokens, prepare_image
+from .imageprep import PreparedImage, estimate_image_tokens, prepare_image
 from .prompt import build_messages, build_user_prompt, estimate_text_tokens, prompt_key
 from .store import Store
 from .vlm import ApiError, MockClient, OpenAICompatClient, extract_json, normalize_result
+
+
+@dataclass
+class PromptSpec:
+    """一种识别任务的提示词规格：缓存标识、构造消息、解析结果、估算文字 token。"""
+    key: str
+    build: Callable[[PreparedImage, dict], list]
+    parse: Callable[[str], dict]
+    text_tokens: int
+
+
+def classify_spec(rules: CategoryRules) -> PromptSpec:
+    """V0.1 分类测试用的提示词规格。"""
+    return PromptSpec(
+        key=prompt_key(rules),
+        build=lambda img, p: build_messages(rules, img.data_url(), p["exif_time"], p["device"]),
+        parse=lambda content: normalize_result(extract_json(content), rules),
+        text_tokens=estimate_text_tokens(build_user_prompt(rules, "2026-01-01 00:00:00", "X"))
+        + 200,
+    )
 
 
 @dataclass
@@ -26,12 +47,13 @@ class Estimate:
     cost: float
 
 
-def estimate(photos, model: ModelProfile, settings: Settings, rules: CategoryRules,
-             store: Store) -> Estimate:
+def estimate(photos, model: ModelProfile, settings: Settings, rules: CategoryRules | None,
+             store: Store, spec: PromptSpec | None = None) -> Estimate:
+    spec = spec or classify_spec(rules)
     max_side = settings.image["max_side"]
-    pv = prompt_key(rules)
+    pv = spec.key
     out_est = settings.budget["est_output_tokens"]
-    text_tok = estimate_text_tokens(build_user_prompt(rules, "2026-01-01 00:00:00", "X")) + 200
+    text_tok = spec.text_tokens
     cached = 0
     in_tok = 0
     uniq = {}
@@ -89,11 +111,13 @@ def select_for_review(photos, model: ModelProfile, settings: Settings, rules: Ca
     return picked
 
 
-def run_recognition(photos, model: ModelProfile, settings: Settings, rules: CategoryRules,
-                    store: Store, client, mock: bool = False, progress=print,
-                    stop_event: threading.Event | None = None) -> RunReport:
+def run_recognition(photos, model: ModelProfile, settings: Settings,
+                    rules: CategoryRules | None, store: Store, client, mock: bool = False,
+                    progress=print, stop_event: threading.Event | None = None,
+                    spec: PromptSpec | None = None) -> RunReport:
+    spec = spec or classify_spec(rules)
     max_side = settings.image["max_side"]
-    pv = prompt_key(rules)
+    pv = spec.key
     quality = settings.image.get("jpeg_quality", 85)
     task_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
     rep = RunReport(task_id=task_id)
@@ -113,7 +137,7 @@ def run_recognition(photos, model: ModelProfile, settings: Settings, rules: Cate
         progress("这些照片之前已识别过，直接使用已有结果，不再花费。")
         return rep
 
-    est = estimate(todo, model, settings, rules, store)
+    est = estimate(todo, model, settings, rules, store, spec)
     per_call = est.cost / max(1, est.to_call) * 1.5    # 留 50% 余量
     guard = BudgetGuard(store, settings.budget["task_limit_yuan"],
                         settings.budget["monthly_limit_yuan"], per_call, mock=mock)
@@ -135,7 +159,7 @@ def run_recognition(photos, model: ModelProfile, settings: Settings, rules: Cate
         cost = 0.0
         try:
             img = prepare_image(p["abs_path"], max_side, quality, sha256=sha)
-            msgs = build_messages(rules, img.data_url(), p["exif_time"], p["device"])
+            msgs = spec.build(img, p)
             if mock:
                 resp = client.chat_for(sha, model, msgs)
             else:
@@ -144,9 +168,9 @@ def run_recognition(photos, model: ModelProfile, settings: Settings, rules: Cate
             cost = model.cost(in_tok, out_tok)
             store.log_call(task_id, model.name, sha, in_tok, out_tok, cost, True, mock)
             try:
-                result = normalize_result(extract_json(resp.content), rules)
+                result = spec.parse(resp.content)
                 status, err = "ok", None
-            except (json.JSONDecodeError, ValueError, AttributeError, TypeError) as e:
+            except (json.JSONDecodeError, ValueError, AttributeError, TypeError, KeyError) as e:
                 result, status, err = None, "parse_error", f"{type(e).__name__}: {e}"
             store.save_result(sha, model.name, pv, max_side, status, resp.content,
                               result, err, in_tok, out_tok, cost, resp.latency_s)
