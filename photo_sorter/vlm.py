@@ -49,7 +49,8 @@ class OpenAICompatClient:
         if self.use_json_mode:
             body["response_format"] = {"type": "json_object"}
         last: Exception | None = None
-        for attempt in range(self.max_retries + 1):
+        extra = 0  # 去掉 JSON 模式的那次重试不占用常规重试次数
+        for attempt in range(self.max_retries + 2):
             t0 = time.monotonic()
             try:
                 r = self._http.post(self.url, json=body)
@@ -67,9 +68,16 @@ class OpenAICompatClient:
                         request_id=d.get("id"),
                     )
                 msg = _safe_error_text(r)
+                if (r.status_code == 400 and "response_format" in body
+                        and "response_format" in msg):
+                    # 服务端在 JSON 模式下生成中止：去掉 JSON 模式重试一次（输出仍按 JSON 解析）
+                    body = {k: v for k, v in body.items() if k != "response_format"}
+                    last = ApiError(f"HTTP {r.status_code}: {msg}", retryable=True)
+                    extra = 1
+                    continue
                 retryable = r.status_code in (408, 429) or r.status_code >= 500
                 last = ApiError(f"HTTP {r.status_code}: {msg}", retryable=retryable)
-            if not last.retryable or attempt == self.max_retries:
+            if not last.retryable or attempt >= self.max_retries + extra:
                 raise last
             time.sleep(min(30, 2 ** attempt + random.random()))
         raise last  # pragma: no cover
@@ -100,14 +108,57 @@ def extract_json(text: str) -> dict:
             v = json.loads(s[i:j + 1])
         else:
             raise
-    # 部分模型偶尔输出 [ {...} ]：取第一个对象
+    # 部分模型偶尔输出 [ {...} ]、["{...}"] 或把 JSON 拆成字符串数组：尽量还原出对象
     if isinstance(v, list):
-        v = next((x for x in v if isinstance(x, dict)), None)
-        if v is None:
-            raise ValueError("模型输出的数组中没有 JSON 对象")
+        v = _object_from_list(v, s)
     if not isinstance(v, dict):
         raise ValueError(f"模型输出不是 JSON 对象：{type(v).__name__}")
     return v
+
+
+def _try_object(text: str):
+    """把一段文字解析成 dict；失败返回 None。"""
+    t = text.strip()
+    for cand in (t, t[t.find("{"):t.rfind("}") + 1] if "{" in t else ""):
+        if not cand:
+            continue
+        try:
+            v = json.loads(cand)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(v, str):          # 被二次转义的 JSON 字符串
+            return _try_object(v) if v.strip() != t else None
+        if isinstance(v, dict):
+            return v
+        if isinstance(v, list):
+            d = next((x for x in v if isinstance(x, dict)), None)
+            if d is not None:
+                return d
+    return None
+
+
+def _object_from_list(items: list, raw: str) -> dict:
+    """数组输出的兜底：取第一个对象；或解析字符串元素；或把字符串片段拼起来再解析。"""
+    d = next((x for x in items if isinstance(x, dict)), None)
+    if d is not None:
+        return d
+    strs = [x for x in items if isinstance(x, str)]
+    for x in strs:
+        d = _try_object(x)
+        if d is not None:
+            return d
+    if strs:
+        for sep in ("", "\n", ","):
+            d = _try_object(sep.join(strs))
+            if d is not None:
+                return d
+    # 数组外面还有对象（如 ["说明"] {...}）
+    i, j = raw.find("{"), raw.rfind("}")
+    if i >= 0 and j > i:
+        d = _try_object(raw[i:j + 1])
+        if d is not None:
+            return d
+    raise ValueError("模型输出的数组中没有 JSON 对象")
 
 
 def _none_if_empty(v):

@@ -291,3 +291,57 @@ def test_keyword_hints_and_prompt_v2():
     assert h["钢筋绑扎"] == "用户自己写的" and h["奇怪分类"] == ""
     text = build_user_prompt(rules, None, None)
     assert PROMPT_VERSION == "v2" and "【箱变垫层浇筑】" in text and "易混工序区分要点" in text
+
+
+# ---------- 用户实测（v0.2.3 结果包）：qwen3.8-flash 返回字符串数组 ----------
+
+def test_extract_json_string_arrays():
+    obj = {"primary": "基础验槽", "watermark": {"text": "施工内容：验槽"}}
+    js = json.dumps(obj, ensure_ascii=False)
+    # 对象被包成字符串放进数组
+    assert extract_json(json.dumps([js], ensure_ascii=False)) == obj
+    # 第一个元素是说明文字，第二个才是对象字符串
+    assert extract_json(json.dumps(["识别结果如下", js], ensure_ascii=False)) == obj
+    # JSON 被拆成多段字符串
+    parts = [js[:10], js[10:30], js[30:]]
+    assert extract_json(json.dumps(parts, ensure_ascii=False)) == obj
+    # 二次转义：数组里是带转义的 JSON 字符串
+    assert extract_json(json.dumps([json.dumps(js)], ensure_ascii=False)) == obj
+    # 字符串里带 ```json 包裹
+    assert extract_json(json.dumps(["```json\n" + js + "\n```"], ensure_ascii=False)) == obj
+    # 纯文字数组仍报解析失败（不编造结果）
+    with pytest.raises(ValueError):
+        extract_json('["基础验槽", "风机基础"]')
+
+
+def test_json_mode_400_falls_back_once():
+    """百炼 JSON 模式生成中止（HTTP 400 …response_format）：去掉 JSON 模式重试一次。"""
+    bodies = []
+
+    def handler(req):
+        b = json.loads(req.content)
+        bodies.append(b)
+        if "response_format" in b:
+            return httpx.Response(400, json={"error": {"message":
+                "Model output became abnormal while generating a JSON response for response_format."}})
+        return httpx.Response(200, json={"id": "r1", "choices": [{"message": {"content": '{"a": 1}'}}],
+                                         "usage": {"prompt_tokens": 5, "completion_tokens": 3}})
+
+    c = OpenAICompatClient("https://x/v1", "sk-test", max_retries=0)
+    c._http = httpx.Client(transport=httpx.MockTransport(handler))
+    from photo_sorter.config import ModelProfile
+    import inspect
+    params = inspect.signature(ModelProfile).parameters
+    m = ModelProfile(**{k: (0 if k != "name" else "qwen-test") for k, p in params.items()
+                        if p.default is inspect._empty})
+    r = c.chat(m, [{"role": "user", "content": "x"}])
+    assert r.content == '{"a": 1}' and len(bodies) == 2
+    assert "response_format" in bodies[0] and "response_format" not in bodies[1]
+
+    # 其他 400 仍然直接报错、不重试
+    bodies.clear()
+    c._http = httpx.Client(transport=httpx.MockTransport(
+        lambda req: (bodies.append(1), httpx.Response(400, json={"error": {"message": "bad image"}}))[1]))
+    with pytest.raises(ApiError):
+        c.chat(m, [{"role": "user", "content": "x"}])
+    assert len(bodies) == 1
