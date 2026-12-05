@@ -535,6 +535,9 @@ def main(argv=None):
     mock = "--mock" in argv or os.environ.get("PHOTO_SORTER_MOCK") == "1"
     app = QApplication(argv)
     app.setApplicationName("施工影像识别测试")
+    from PySide6.QtCore import QSettings
+    from . import theme
+    theme.apply_theme(app, str(QSettings("photo-organizer", "main").value("theme", "auto")))
     w = MainWindow(mock=mock)
     w.show()
     return app.exec()

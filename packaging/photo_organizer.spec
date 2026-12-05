@@ -11,7 +11,8 @@ a = Analysis(
     # config 目录下的所有资源（设置样例、业主工序要求、标准目录树）都要打包进去
     datas=[(str(f), "config") for f in sorted((ROOT / "config").iterdir())
            if f.suffix in (".yaml", ".txt")],
-    hiddenimports=collect_submodules("keyring.backends") + ["pillow_heif"],
+    hiddenimports=collect_submodules("keyring.backends") + collect_submodules("qdarktheme")
+    + ["pillow_heif", "darkdetect"],
     excludes=["tkinter", "matplotlib", "pytest", "IPython", "numpy", "lxml"],
 )
 pyz = PYZ(a.pure)

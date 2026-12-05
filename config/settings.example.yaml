@@ -17,23 +17,25 @@ api:
 # !!! 价格为开发时参考值，使用前请在阿里云百炼「模型价格」页面核实并修改 !!!
 # image_patch_px：每个图像 Token 对应的像素边长（Qwen2.5-VL 为 28，Qwen3-VL 为 32），仅用于事前估算。
 models:
+  # 模型名称必须与阿里云百炼“模型广场”里的模型代码一致；也可在软件“工具 → 模型设置”里修改。
+  # 以下三个是用户 2026-12 实测可用的模型；价格单位 元/百万 Token，请按官方价格页核实。
   flash:
-    name: qwen3-vl-flash
-    price_input: 0.15          # 需核实
-    price_output: 1.5          # 需核实
+    name: qwen3.7-flash          # 低价档（实测推荐：准确率与两段式相当，成本最低）
+    price_input: 0.2
+    price_output: 0.8
     image_patch_px: 32
   plus:
-    name: qwen3-vl-plus
-    price_input: 1.0           # 参考：≤32K 输入档 1 元/百万（需核实）
-    price_output: 10.0         # 参考：≤32K 输入档 10 元/百万（需核实）
+    name: qwen3.8-flash          # 标准档
+    price_input: 0.8
+    price_output: 2.7
     image_patch_px: 32
   max:
-    name: qwen-vl-max
-    price_input: 1.6           # 需核实
-    price_output: 4.0          # 需核实
-    image_patch_px: 28
+    name: qwen3.7-plus           # 高级档（疑难照片复核）
+    price_input: 2.0
+    price_output: 8.0
+    image_patch_px: 32
 
-default_model: plus            # 首轮识别使用的档案
+default_model: flash           # 首轮识别使用的档案
 review_model: max              # 疑难照片复核使用的档案（escalate 命令）
 
 image:

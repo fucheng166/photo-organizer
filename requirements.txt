@@ -5,4 +5,5 @@ PyYAML>=6.0               # 配置
 openpyxl>=3.1             # Excel 标注表与报告
 PySide6-Essentials>=6.6   # 图形界面
 keyring>=24.0             # 密钥保存到 Windows 凭据管理器
+pyqtdarktheme-fork==2.3.6  # 界面主题（开源 PyQtDarkTheme 的维护分支，MIT 许可，纯 Python）
 pytest>=8.0               # 测试

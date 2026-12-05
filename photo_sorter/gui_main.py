@@ -15,30 +15,33 @@ from pathlib import Path
 from PIL import Image, ImageOps
 from PySide6.QtCore import QEvent, QItemSelectionModel, QSettings, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (QAction, QBrush, QColor, QCursor, QDesktopServices, QFont, QImage,
-                           QPixmap)
+                           QPainter, QPixmap)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
                                QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout,
                                QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
                                QMessageBox, QProgressBar, QPushButton, QScrollArea,
-                               QSizePolicy, QSplitter, QTableWidget, QTableWidgetItem,
+                               QSizePolicy, QSplitter, QStyle, QStyledItemDelegate,
+                               QStyleOptionViewItem, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
 from . import __version__
-from .config import load_settings
+from .config import load_settings, save_model_settings, user_settings_path
 from .gui_v01 import Worker
 from .tree import ArchiveTree, standard_tree_text
 from .organizer import (CONFIRM, DECISION_TEXT, DEFAULT_TEMPLATE, DONE, FINISHED, READY,
                         REVIEW, SENT, SKIP, TEMPLATE_HELP, Organizer)
 from .secret_store import get_api_key, mask, save_api_key
+from . import theme
 
 COLORS = {READY: "#d4edda", CONFIRM: "#fff3cd", REVIEW: "#f8d7da", SKIP: "#e2e3e5",
           DONE: "#cce5ff", SENT: "#e6d8f5", "new": "#eeeeee"}
-MODELS = [("plus", "标准模型（推荐）"), ("flash", "低价模型"), ("max", "高级模型")]
+# 档位顺序与默认档：实测 qwen3.7-flash（低价档）准确率与两段式相当、成本最低，作为推荐默认
+MODELS = [("flash", "低价模型（推荐）"), ("plus", "标准模型"), ("max", "高级模型")]
 COLS = ["状态", "原文件名", "大类", "位置", "子部位", "工序", "拍摄日期", "新文件名", "目标文件夹",
         "说明"]
 NOTE_COL = len(COLS) - 1
 # 各列（最小宽度, 最大宽度）：按内容自动调整但不超过上限，长说明不挤占关键列
-COL_W = {0: (100, 130), 1: (120, 220), 2: (84, 110), 3: (64, 120), 4: (52, 70), 5: (100, 190),
+COL_W = {0: (118, 140), 1: (120, 220), 2: (84, 110), 3: (64, 120), 4: (52, 70), 5: (100, 190),
          6: (88, 96), 7: (150, 250), 8: (150, 240)}
 NOTE_W = 180
 FILTERS = [("全部", None), ("待识别", "new"), ("可归档", READY), ("需确认", CONFIRM),
@@ -63,6 +66,35 @@ def filter_match(it, want) -> bool:
     if want == "new":
         return it.status == "new"
     return it.status != "new" and it.decision == want
+
+
+STATE_ROLE = Qt.UserRole + 1
+
+
+class StatePillDelegate(QStyledItemDelegate):
+    """状态列画成圆角色块（浅色底 + 深色字），不受主题隔行底色影响，深浅主题都看得清。"""
+
+    def paint(self, painter, option, index):
+        key = index.data(STATE_ROLE)
+        if key is None:
+            return super().paint(painter, option, index)
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        text = opt.text
+        opt.text = ""
+        opt.backgroundBrush = QBrush()     # 整格不铺底色，只画色块
+        style = opt.widget.style() if opt.widget else QApplication.style()
+        style.drawControl(QStyle.CE_ItemViewItem, opt, painter, opt.widget)  # 选中/隔行底色
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        r = option.rect.adjusted(4, 4, -4, -4)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(COLORS.get(key, "#eeeeee")))
+        painter.drawRoundedRect(r, 6, 6)
+        painter.setPen(QColor("#1a1a1a"))
+        painter.drawText(r.adjusted(6, 0, -4, 0), Qt.AlignVCenter | Qt.AlignLeft,
+                         painter.fontMetrics().elidedText(text, Qt.ElideRight, r.width() - 10))
+        painter.restore()
 
 
 class ClickableLabel(QLabel):
@@ -173,6 +205,63 @@ def load_preview(path: str, max_side: int = 900) -> QPixmap | None:
         return None
 
 
+class ModelDialog(QDialog):
+    """三档模型的名称和价格。名称必须与阿里云百炼“模型广场”里的模型代码完全一致。"""
+
+    def __init__(self, settings, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("模型设置")
+        v = QVBoxLayout(self)
+        tip = QLabel("模型名称要和阿里云百炼控制台“模型广场”里的模型代码完全一致（例如 qwen3.7-flash）。"
+                     "\n价格单位：元/百万 Token，只用于估算花费，请按百炼官方价格页填写。"
+                     f"\n保存位置：{user_settings_path()}")
+        tip.setWordWrap(True)
+        tip.setObjectName("sub")
+        v.addWidget(tip)
+        from PySide6.QtWidgets import QDoubleSpinBox, QGridLayout
+        grid = QGridLayout()
+        for c, t in enumerate(("档位", "模型名称", "输入价格", "输出价格")):
+            grid.addWidget(QLabel(f"<b>{t}</b>"), 0, c)
+        self.rows = {}
+        for r, (k, label) in enumerate(MODELS, start=1):
+            m = settings.models.get(k)
+            name = QLineEdit(m.name if m else "")
+            name.setMinimumWidth(220)
+            pin, pout = QDoubleSpinBox(), QDoubleSpinBox()
+            for sb, val in ((pin, m.price_input if m else 0), (pout, m.price_output if m else 0)):
+                sb.setDecimals(3)
+                sb.setRange(0, 1000)
+                sb.setValue(val)
+            grid.addWidget(QLabel(label), r, 0)
+            grid.addWidget(name, r, 1)
+            grid.addWidget(pin, r, 2)
+            grid.addWidget(pout, r, 3)
+            self.rows[k] = (name, pin, pout)
+        v.addLayout(grid)
+        h = QHBoxLayout()
+        h.addStretch(1)
+        ok, cancel = QPushButton("保存"), QPushButton("取消")
+        ok.setObjectName("primary")
+        ok.clicked.connect(self._ok)
+        cancel.clicked.connect(self.reject)
+        h.addWidget(ok)
+        h.addWidget(cancel)
+        v.addLayout(h)
+
+    def _ok(self):
+        for k, (name, _, _) in self.rows.items():
+            if not re.fullmatch(r"[A-Za-z0-9._\-]+", name.text().strip()):
+                QMessageBox.warning(self, "模型名称不对",
+                                    f"“{dict(MODELS)[k]}”的模型名称只能包含英文字母、数字、点、横线，"
+                                    "请从百炼模型广场复制模型代码。")
+                return
+        self.accept()
+
+    def values(self) -> dict:
+        return {k: {"name": n.text().strip(), "price_input": a.value(), "price_output": b.value()}
+                for k, (n, a, b) in self.rows.items()}
+
+
 class MainWindow(QMainWindow):
     def __init__(self, mock: bool = False):
         super().__init__()
@@ -222,6 +311,20 @@ class MainWindow(QMainWindow):
         a.triggered.connect(lambda: QDesktopServices.openUrl(
             QUrl("https://bailian.console.aliyun.com/")))
         m.addAction(a)
+        a = QAction("模型设置（名称、价格）…", self)
+        a.triggered.connect(self.edit_models)
+        m.addAction(a)
+        sub = m.addMenu("外观")
+        cur = self.qs.value("theme", "auto")
+        for k, label in theme.MODES:
+            a = QAction(label, self, checkable=True)
+            a.setChecked(k == cur)
+            a.triggered.connect(lambda _=False, k=k: self._set_theme(k))
+            sub.addAction(a)
+        from PySide6.QtGui import QActionGroup
+        grp = QActionGroup(self)
+        for a in sub.actions():
+            grp.addAction(a)
         m.addSeparator()
         a = QAction("识别准确率测试（V0.1）…", self)
         a.triggered.connect(self.open_v01)
@@ -237,11 +340,13 @@ class MainWindow(QMainWindow):
     # ================================================================ 上方：三步
     def _build_top(self):
         g = QGroupBox()
+        g.setObjectName("card")
         v = QVBoxLayout(g)
+        v.setSpacing(8)
         # ① 归档目录
         h = QHBoxLayout()
         h.addWidget(self._step("①"))
-        h.addWidget(QLabel("归档目录："))
+        h.addWidget(self._title("归档目录："))
         self.btn_root = QPushButton("选择…")
         self.btn_root.clicked.connect(self.choose_archive)
         self.lbl_root = QLabel("请选择已经建好目录树的归档文件夹（例如“888工序见证照片”）")
@@ -249,12 +354,13 @@ class MainWindow(QMainWindow):
         h.addWidget(self.lbl_root, 1)
         v.addLayout(h)
         self.lbl_tree = QLabel("")
-        self.lbl_tree.setStyleSheet("margin-left:32px;")
+        self.lbl_tree.setObjectName("sub")
+        self.lbl_tree.setStyleSheet("margin-left:34px;")
         v.addWidget(self.lbl_tree)
         # ② 待整理照片
         h = QHBoxLayout()
         h.addWidget(self._step("②"))
-        h.addWidget(QLabel("待整理照片："))
+        h.addWidget(self._title("待整理照片："))
         self.btn_add_dir = QPushButton("添加文件夹…")
         self.btn_add_dir.clicked.connect(self.add_folder)
         self.btn_add_files = QPushButton("添加照片 / 压缩包…")
@@ -262,6 +368,7 @@ class MainWindow(QMainWindow):
         self.btn_clear = QPushButton("清空列表")
         self.btn_clear.clicked.connect(self.clear_items)
         self.lbl_items = QLabel("可以直接把文件夹或照片拖到窗口里")
+        self.lbl_items.setObjectName("sub")
         for w in (self.btn_add_dir, self.btn_add_files, self.btn_clear):
             h.addWidget(w)
         h.addWidget(self.lbl_items, 1)
@@ -269,17 +376,17 @@ class MainWindow(QMainWindow):
         # ③ 识别
         h = QHBoxLayout()
         h.addWidget(self._step("③"))
-        h.addWidget(QLabel("识别模型："))
+        h.addWidget(self._title("识别模型："))
         self.cmb_model = QComboBox()
-        for k, name in MODELS:
-            self.cmb_model.addItem(name, k)
-        saved = self.qs.value("model", "plus")
+        self._fill_models()
+        saved = self.qs.value("model", "flash")
         self.cmb_model.setCurrentIndex(max(0, [k for k, _ in MODELS].index(saved)
                                            if saved in dict(MODELS) else 0))
         self.cmb_model.currentIndexChanged.connect(self._model_changed)
         h.addWidget(self.cmb_model)
         self.btn_start = QPushButton("开始识别")
-        self.btn_start.setMinimumHeight(30)
+        self.btn_start.setObjectName("primary")
+        self.btn_start.setMinimumHeight(32)
         self.btn_start.clicked.connect(self.start_recognize)
         self.btn_stop = QPushButton("停止")
         self.btn_stop.clicked.connect(lambda: (self._stop.set(), self._log("正在停止…")))
@@ -294,9 +401,10 @@ class MainWindow(QMainWindow):
         self.progress = QProgressBar()
         self.progress.setRange(0, 1)
         self.progress.setValue(0)
-        self.progress.setMaximumHeight(14)
+        self.progress.setMaximumHeight(8)
         self.progress.setTextVisible(False)
         self.lbl_status = QLabel("")
+        self.lbl_status.setObjectName("sub")
         h.addWidget(self.progress, 1)
         h.addWidget(self.lbl_status, 2)
         v.addLayout(h)
@@ -304,11 +412,15 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _step(t):
+        """圆形步骤编号（样式见 theme.py 的 QLabel#step）。"""
+        lb = QLabel({"①": "1", "②": "2", "③": "3", "④": "4", "⑤": "5"}.get(t, t))
+        lb.setObjectName("step")
+        return lb
+
+    @staticmethod
+    def _title(t):
         lb = QLabel(t)
-        f = QFont()
-        f.setPointSize(14)
-        f.setBold(True)
-        lb.setFont(f)
+        lb.setObjectName("stepTitle")
         return lb
 
     # ================================================================ 中间：列表 + 详情
@@ -319,7 +431,7 @@ class MainWindow(QMainWindow):
         lv.setContentsMargins(0, 0, 0, 0)
         h = QHBoxLayout()
         h.addWidget(self._step("④"))
-        h.addWidget(QLabel("检查结果：显示"))
+        h.addWidget(self._title("检查结果：显示"))
         self.cmb_filter = QComboBox()
         for name, _ in FILTERS:
             self.cmb_filter.addItem(name)
@@ -339,14 +451,21 @@ class MainWindow(QMainWindow):
         self.table.horizontalHeader().setMinimumSectionSize(40)
         self.table.setTextElideMode(Qt.ElideMiddle)       # 路径/文件名保留首尾
         self.table.setWordWrap(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setItemDelegateForColumn(0, StatePillDelegate(self.table))
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().setDefaultSectionSize(30)
+        self.table.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         for c, (lo, _) in COL_W.items():
             self.table.setColumnWidth(c, lo)
         self.table.setColumnWidth(NOTE_COL, NOTE_W)
         self._size_sig = None
         self.table.itemSelectionChanged.connect(self.show_detail)
         lv.addWidget(self.table)
-        lv.addWidget(QLabel("提示：按住 Ctrl 或 Shift 可多选，在右侧一次修改多张；"
-                            "完整说明和拟归档路径显示在右侧。"))
+        tip = QLabel("提示：按住 Ctrl 或 Shift 可多选，在右侧一次修改多张；"
+                     "完整说明和拟归档路径显示在右侧。")
+        tip.setObjectName("sub")
+        lv.addWidget(tip)
         sp.addWidget(left)
 
         right = QWidget()
@@ -354,8 +473,8 @@ class MainWindow(QMainWindow):
         rv.setContentsMargins(4, 0, 0, 0)
         self.lbl_img = ClickableLabel("选择左侧照片查看")
         self.lbl_img.setAlignment(Qt.AlignCenter)
-        self.lbl_img.setMinimumSize(360, 240)
-        self.lbl_img.setStyleSheet("background:#222;color:#aaa;")
+        self.lbl_img.setMinimumSize(320, 150)
+        self.lbl_img.setObjectName("imageBox")
         self.lbl_img.setCursor(QCursor(Qt.PointingHandCursor))
         self.lbl_img.setToolTip("点击查看大图（看清水印）")
         self.lbl_img.clicked.connect(self.open_viewer)
@@ -365,7 +484,9 @@ class MainWindow(QMainWindow):
         h = QHBoxLayout()
         self.btn_view = QPushButton("查看大图")
         self.btn_view.clicked.connect(self.open_viewer)
-        h.addWidget(QLabel("点击图片可放大看水印"))
+        t = QLabel("点击图片可放大看水印")
+        t.setObjectName("sub")
+        h.addWidget(t)
         h.addStretch(1)
         h.addWidget(self.btn_view)
         rv.addLayout(h)
@@ -374,14 +495,13 @@ class MainWindow(QMainWindow):
         self.lbl_dest.setObjectName("destBox")
         self.lbl_dest.setWordWrap(True)
         self.lbl_dest.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.lbl_dest.setStyleSheet("QLabel#destBox{background:#eef5ff;color:#102a43;"
-                                    "border:1px solid #9ec5fe;border-radius:4px;padding:6px;}")
         rv.addWidget(self.lbl_dest)
         self.lbl_info = QLabel("")
         self.lbl_info.setWordWrap(True)
         self.lbl_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.lbl_info.setAlignment(Qt.AlignTop)
         info_scroll = QScrollArea()
+        info_scroll.setMinimumHeight(50)
         info_scroll.setWidgetResizable(True)
         info_scroll.setFrameShape(QFrame.NoFrame)
         info_scroll.setWidget(self.lbl_info)
@@ -391,6 +511,7 @@ class MainWindow(QMainWindow):
         self._preview_timer.setInterval(200)
         self._preview_timer.timeout.connect(self.update_dest_preview)
         form_box = QGroupBox("修改（作用于选中的照片）")
+        form_box.setObjectName("card")
         form = QFormLayout(form_box)
         self.ed_cat = QComboBox()
         self.ed_cat.setEditable(True)
@@ -435,15 +556,17 @@ class MainWindow(QMainWindow):
     # ================================================================ 下方：归档
     def _build_bottom(self):
         g = QGroupBox()
+        g.setObjectName("card")
         v = QVBoxLayout(g)
         h = QHBoxLayout()
         h.addWidget(self._step("⑤"))
-        h.addWidget(QLabel("命名规则："))
+        h.addWidget(self._title("命名规则："))
         self.ed_tpl = QLineEdit(self.qs.value("template", DEFAULT_TEMPLATE))
         self.ed_tpl.setToolTip(TEMPLATE_HELP)
         self.ed_tpl.editingFinished.connect(self.apply_template)
         h.addWidget(self.ed_tpl, 1)
         self.lbl_tpl = QLabel(TEMPLATE_HELP)
+        self.lbl_tpl.setObjectName("sub")
         h.addWidget(self.lbl_tpl)
         v.addLayout(h)
         h = QHBoxLayout()
@@ -453,11 +576,11 @@ class MainWindow(QMainWindow):
         h.addWidget(self.chk_review)
         h.addStretch(1)
         self.lbl_archive_hint = QLabel("")
-        self.lbl_archive_hint.setStyleSheet("color:#c76b00;font-weight:bold;")
+        self.lbl_archive_hint.setObjectName("hintWarn")
         h.addWidget(self.lbl_archive_hint)
         self.btn_archive = QPushButton("确认归档")
         self.btn_archive.setMinimumHeight(34)
-        self.btn_archive.setStyleSheet("font-weight:bold;")
+        self.btn_archive.setObjectName("primary")
         self.btn_archive.clicked.connect(self.do_archive)
         self.btn_undo = QPushButton("撤销上一批归档")
         self.btn_undo.clicked.connect(self.do_undo)
@@ -614,6 +737,39 @@ class MainWindow(QMainWindow):
                 self.refresh_table()
 
     # ================================================================ 识别
+    def _fill_models(self):
+        """档位下拉框：显示档位名 + 实际模型名称，便于核对。"""
+        cur = self.cmb_model.currentData()
+        self.cmb_model.blockSignals(True)
+        self.cmb_model.clear()
+        for k, label in MODELS:
+            m = self.settings.models.get(k)
+            self.cmb_model.addItem(f"{label} · {m.name}" if m else label, k)
+        if cur is not None:
+            self.cmb_model.setCurrentIndex(max(0, self.cmb_model.findData(cur)))
+        self.cmb_model.blockSignals(False)
+
+    def edit_models(self):
+        dlg = ModelDialog(self.settings, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        try:
+            path = save_model_settings(dlg.values())
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.critical(self, "保存失败", f"保存模型设置失败：{e}")
+            return
+        self.settings = load_settings()
+        if self.org:
+            self.org.settings = self.settings
+        self._fill_models()
+        self._model_changed()
+        self._log(f"模型设置已保存到 {path}")
+
+    def _set_theme(self, mode: str):
+        self.qs.setValue("theme", mode)
+        theme.apply_theme(QApplication.instance(), mode)
+        self.refresh_table()
+
     def _model_changed(self):
         k = self.cmb_model.currentData()
         self.qs.setValue("model", k)
@@ -729,8 +885,9 @@ class MainWindow(QMainWindow):
                 cell = QTableWidgetItem(v)
                 cell.setToolTip(tips.get(c) or v)
                 if c == 0:
+                    cell.setData(STATE_ROLE, key)   # 由 StatePillDelegate 画成色块
                     cell.setBackground(QBrush(QColor(COLORS.get(key, "#ffffff"))))
-                    cell.setForeground(black)       # 浅色底配深色字，深色主题下也看得清
+                    cell.setForeground(black)
                 self.table.setItem(r, c, cell)
         self.table.setUpdatesEnabled(True)
         self._autosize()
@@ -747,11 +904,17 @@ class MainWindow(QMainWindow):
             skip_detail.append(f"重复 {c['dup']}")
         if c["unreadable"]:
             skip_detail.append(f"损坏 {c['unreadable']}")
-        self.lbl_counts.setText(
-            f"共 {c['total']} 张：可归档 {c[READY]}，需确认 {c[CONFIRM]}，放复核区 {c[REVIEW]}，"
-            f"跳过 {c[SKIP]}" + (f"（{'，'.join(skip_detail)}）" if skip_detail else "") +
-            f"；已正式归档 {c[DONE]}，已送人工复核 {c[SENT]}" +
-            (f"；待识别 {c['unrecognized']}" if c["unrecognized"] else ""))
+        def chip(key, text):
+            return (f"<span style='background:{COLORS[key]};color:#1a1a1a;'>"
+                    f"&nbsp;{text}&nbsp;</span>")
+        parts = [f"共 {c['total']} 张", chip(READY, f"可归档 {c[READY]}"),
+                 chip(CONFIRM, f"需确认 {c[CONFIRM]}"), chip(REVIEW, f"放复核区 {c[REVIEW]}"),
+                 chip(SKIP, f"跳过 {c[SKIP]}" + (f"（{'，'.join(skip_detail)}）"
+                                                 if skip_detail else "")),
+                 chip(DONE, f"已正式归档 {c[DONE]}"), chip(SENT, f"已送人工复核 {c[SENT]}")]
+        if c["unrecognized"]:
+            parts.append(chip("new", f"待识别 {c['unrecognized']}"))
+        self.lbl_counts.setText("&nbsp; ".join(parts))
         self.lbl_items.setText(f"列表中 {c['total']} 张")
         self._counts = c
         self._refresh_est()
@@ -1154,6 +1317,7 @@ def main(argv=None):
     mock = "--mock" in argv or os.environ.get("PHOTO_SORTER_MOCK") == "1"
     app = QApplication(argv)
     app.setApplicationName("施工影像整理归档")
+    theme.apply_theme(app, str(QSettings("photo-organizer", "main").value("theme", "auto")))
     from .v01_flow import setup_logging
     setup_logging(load_settings().work_dir)
     w = MainWindow(mock=mock)

@@ -218,3 +218,31 @@ def test_acceptance_script(tmp_path):
     failed = [c for c in rep["checks"] if not c["ok"]]
     assert p.returncode == 0 and rep["passed"], (failed, rep.get("error"))
     assert len(rep["checks"]) >= 30
+
+
+def test_model_settings_and_theme(tmp_path, monkeypatch):
+    """工具 → 模型设置：保存到 程序目录/config/settings.yaml，保留其他设置；主题深浅可切换。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    import photo_sorter.config as cfg
+    monkeypatch.setattr(cfg, "app_dir", lambda: tmp_path)
+    s0 = cfg.load_settings()
+    assert s0.models["flash"].name == "qwen3.7-flash"      # 内置默认是实测可用的模型
+    assert s0.raw["default_model"] == "flash"
+    p = cfg.save_model_settings({"max": {"name": "qwen3.9-plus", "price_input": 3,
+                                         "price_output": 9}})
+    assert p == tmp_path / "config" / "settings.yaml"
+    s1 = cfg.load_settings()
+    assert s1.models["max"].name == "qwen3.9-plus" and s1.models["max"].price_output == 9
+    assert s1.models["flash"].name == "qwen3.7-flash" and s1.budget == s0.budget
+
+    from PySide6.QtWidgets import QApplication
+    from photo_sorter import theme
+    import photo_sorter.gui_main as g
+    app = QApplication.instance() or QApplication([])
+    assert theme.apply_theme(app, "dark") is True and theme.is_dark()
+    assert theme.apply_theme(app, "light") is False
+    assert "QPushButton#primary" in app.styleSheet()
+    dlg = g.ModelDialog(s1)
+    dlg.rows["flash"][0].setText("qwen3.7-flash")
+    assert dlg.values()["max"]["name"] == "qwen3.9-plus"

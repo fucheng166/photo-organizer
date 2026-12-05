@@ -136,6 +136,31 @@ def load_settings(path: str | Path | None = None) -> Settings:
     return Settings(raw=raw, work_dir=work_dir, models=models)
 
 
+def user_settings_path() -> Path:
+    return app_dir() / "config" / "settings.yaml"
+
+
+def save_model_settings(models: dict[str, dict]) -> Path:
+    """保存三档模型的名称和价格到 程序目录/config/settings.yaml（其他设置保持不变）。
+
+    models: {"flash": {"name":..., "price_input":..., "price_output":...}, ...}
+    """
+    src = _default_config("settings")
+    raw = yaml.safe_load(Path(src).read_text(encoding="utf-8"))
+    for k, v in models.items():
+        m = dict(raw["models"].get(k) or {})
+        m.update(name=str(v["name"]).strip(), price_input=float(v["price_input"]),
+                 price_output=float(v["price_output"]))
+        raw["models"][k] = m
+    dst = user_settings_path()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(".tmp")
+    tmp.write_text("# 由“工具 → 模型设置”保存；价格单位：元/百万 Token，请按阿里云官方价格页核实\n"
+                   + yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    tmp.replace(dst)
+    return dst
+
+
 def load_categories(path: str | Path | None = None) -> CategoryRules:
     if path is None:
         path = _default_config("categories")

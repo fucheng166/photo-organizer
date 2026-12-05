@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import io
 import json
 import shutil
@@ -31,7 +32,8 @@ class Checker:
         self.items: list[dict] = []
 
     def check(self, name: str, ok: bool, detail="") -> bool:
-        self.items.append({"name": name, "ok": bool(ok), "detail": str(detail)})
+        detail = re.sub(r"<[^>]+>", "", str(detail)).replace("&nbsp;", " ")
+        self.items.append({"name": name, "ok": bool(ok), "detail": detail})
         return ok
 
     @property
@@ -58,7 +60,6 @@ def _ledger_rows(path: Path) -> list[dict]:
 
 def run(out: Path) -> Checker:
     from PySide6.QtCore import QSettings
-    from PySide6.QtGui import QColor, QPalette
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     from . import gui_main as g
@@ -409,12 +410,10 @@ def run(out: Path) -> Checker:
     w.grab().save(str(shots / "5_撤销后.png"))
 
     # ================= 8. 深色主题下的提示条 =================
-    pal = QPalette()
-    for role, col in ((QPalette.Window, "#202020"), (QPalette.WindowText, "#ffffff"),
-                      (QPalette.Base, "#2b2b2b"), (QPalette.Text, "#ffffff"),
-                      (QPalette.Button, "#333333"), (QPalette.ButtonText, "#ffffff")):
-        pal.setColor(role, QColor(col))
-    app.setPalette(pal)
+    from . import theme
+    w.grab().save(str(shots / "6_浅色主题_主窗口.png"))
+    theme.apply_theme(app, "dark")
+    w.refresh_table()
     app.processEvents()
     if banner:
         img = banner.grab().toImage()
@@ -426,7 +425,7 @@ def run(out: Path) -> Checker:
                  bg.lightness() > 180 and dark_px > 50,
                  f"底色亮度 {bg.lightness()}，深色文字像素 {dark_px}")
     w.grab().save(str(shots / "6_深色主题_主窗口.png"))
-    app.setPalette(QPalette())
+    theme.apply_theme(app, "light")
     w.close()
     app.processEvents()
 
@@ -476,6 +475,8 @@ def main(argv) -> int:
     out = Path(argv[i + 1] if len(argv) > i + 1 else "验收结果").resolve()
     app = QApplication.instance() or QApplication([a for a in argv if a != "--acceptance"])
     app.setApplicationName("施工影像整理归档-验收")
+    from . import theme
+    theme.apply_theme(app, "light")
     ck, err = Checker(), None
     try:
         ck = run(out)
