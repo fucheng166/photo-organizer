@@ -40,8 +40,10 @@ jobs:
           $name = "施工影像识别测试-v$ver"
           Copy-Item packaging/extra/* dist/PhotoOrganizer/
           Rename-Item dist/PhotoOrganizer $name
-          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name-windows.zip"
-          "ZIP=dist/$name-windows.zip" >> $env:GITHUB_ENV
+          # 下载文件名用英文（GitHub 会删掉文件名中的中文），解压出的文件夹仍是中文名
+          $zip = "dist/PhotoOrganizer-v$ver-windows.zip"
+          Compress-Archive -Path "dist/$name" -DestinationPath $zip
+          "ZIP=$zip" >> $env:GITHUB_ENV
           "VER=$ver" >> $env:GITHUB_ENV
 
       - uses: actions/upload-artifact@v4
