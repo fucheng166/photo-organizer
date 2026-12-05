@@ -205,40 +205,102 @@ def load_preview(path: str, max_side: int = 900) -> QPixmap | None:
         return None
 
 
-class ModelDialog(QDialog):
-    """三档模型的名称和价格。名称必须与阿里云百炼“模型广场”里的模型代码完全一致。"""
+class ApiDialog(QDialog):
+    """接口与模型设置：选服务商（或自定义 OpenAI 兼容接口）、填密钥、设三档模型，每档可单独测试。"""
+    _done = Signal(str, object)          # 后台测试线程 → 界面（档位, 结果）
 
-    def __init__(self, settings, parent=None):
+    def __init__(self, settings, parent=None, mock: bool = False):
         super().__init__(parent)
-        self.setWindowTitle("模型设置")
-        v = QVBoxLayout(self)
-        tip = QLabel("模型名称要和阿里云百炼控制台“模型广场”里的模型代码完全一致（例如 qwen3.7-flash）。"
-                     "\n价格单位：元/百万 Token，只用于估算花费，请按百炼官方价格页填写。"
-                     f"\n保存位置：{user_settings_path()}")
-        tip.setWordWrap(True)
-        tip.setObjectName("sub")
-        v.addWidget(tip)
         from PySide6.QtWidgets import QDoubleSpinBox, QGridLayout
-        grid = QGridLayout()
-        for c, t in enumerate(("档位", "模型名称", "输入价格", "输出价格")):
+        from .apitest import CUSTOM, PRESETS, preset_for
+        from .secret_store import account_for
+        self.settings, self.mock = settings, mock
+        self._presets = PRESETS
+        self.setWindowTitle("接口与模型设置")
+        self.resize(880, 700)
+        v = QVBoxLayout(self)
+
+        box = QGroupBox("接口")
+        box.setObjectName("card")
+        f = QFormLayout(box)
+        self.cmb_preset = QComboBox()
+        for name, _, _ in PRESETS:
+            self.cmb_preset.addItem(name)
+        self.cmb_preset.addItem(CUSTOM)
+        self.ed_url = QLineEdit(settings.api.get("base_url", ""))
+        self.ed_url.setPlaceholderText("例如 https://dashscope.aliyuncs.com/compatible-mode/v1")
+        self.cmb_preset.setCurrentText(preset_for(self.ed_url.text()))
+        self.cmb_preset.currentTextChanged.connect(self._preset_changed)
+        self.ed_url.textChanged.connect(self._url_changed)
+        self.chk_json = QCheckBox("使用 JSON 模式（服务商支持时更稳定；测试报“请求被拒绝”时可取消勾选）")
+        self.chk_json.setChecked(bool(settings.api.get("use_json_mode", True)))
+        self.ed_key = QLineEdit()
+        self.ed_key.setEchoMode(QLineEdit.Password)
+        self.lbl_keyhint = QLabel("")
+        self.lbl_keyhint.setObjectName("sub")
+        f.addRow("服务商", self.cmb_preset)
+        f.addRow("接口地址", self.ed_url)
+        f.addRow("", self.chk_json)
+        f.addRow("API 密钥", self.ed_key)
+        f.addRow("", self.lbl_keyhint)
+        v.addWidget(box)
+
+        box = QGroupBox("三档模型（识别时在主界面选择用哪一档）")
+        box.setObjectName("card")
+        grid = QGridLayout(box)
+        for c, t in enumerate(("档位", "模型名称", "输入价格", "输出价格", "")):
             grid.addWidget(QLabel(f"<b>{t}</b>"), 0, c)
         self.rows = {}
         for r, (k, label) in enumerate(MODELS, start=1):
             m = settings.models.get(k)
-            name = QLineEdit(m.name if m else "")
-            name.setMinimumWidth(220)
+            name = QComboBox()
+            name.setEditable(True)
+            name.setCurrentText(m.name if m else "")
+            name.setMinimumWidth(260)
             pin, pout = QDoubleSpinBox(), QDoubleSpinBox()
             for sb, val in ((pin, m.price_input if m else 0), (pout, m.price_output if m else 0)):
                 sb.setDecimals(3)
                 sb.setRange(0, 1000)
                 sb.setValue(val)
+            btn = QPushButton("测试")
+            btn.setToolTip("用一张程序生成的测试图调用一次该模型（不上传真实照片，费用极少）")
+            btn.clicked.connect(lambda _=False, k=k: self.run_test(k))
             grid.addWidget(QLabel(label), r, 0)
             grid.addWidget(name, r, 1)
             grid.addWidget(pin, r, 2)
             grid.addWidget(pout, r, 3)
-            self.rows[k] = (name, pin, pout)
-        v.addLayout(grid)
+            grid.addWidget(btn, r, 4)
+            self.rows[k] = (name, pin, pout, btn)
         h = QHBoxLayout()
+        self.btn_list = QPushButton("从服务商获取模型列表")
+        self.btn_list.clicked.connect(self.fetch_models)
+        self.btn_test_all = QPushButton("全部测试")
+        self.btn_test_all.clicked.connect(lambda: [self.run_test(k) for k in self.rows])
+        h.addWidget(self.btn_list)
+        h.addWidget(self.btn_test_all)
+        h.addStretch(1)
+        grid.addLayout(h, len(MODELS) + 1, 0, 1, 5)
+        tip = QLabel("模型名称要和服务商控制台里的“模型代码”完全一致，并且要选支持图片输入的视觉模型。"
+                     "价格单位：元/百万 Token，只用于估算花费和预算控制，请按服务商官方价格页填写。")
+        tip.setWordWrap(True)
+        tip.setObjectName("sub")
+        grid.addWidget(tip, len(MODELS) + 2, 0, 1, 5)
+        v.addWidget(box)
+
+        self.lbl_result = QLabel("点“测试”检查：接口能否连通、密钥是否有效、模型是否存在、能否看懂图片。")
+        self.lbl_result.setWordWrap(True)
+        self.lbl_result.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_result.setAlignment(Qt.AlignTop)
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setWidget(self.lbl_result)
+        v.addWidget(sc, 1)
+        self._results: dict[str, str] = {}
+        self._busy: set[str] = set()
+        self._done.connect(self._show_result)
+
+        h = QHBoxLayout()
+        h.addWidget(QLabel(f"保存位置：{user_settings_path()}（密钥只保存在 Windows 凭据管理器）"))
         h.addStretch(1)
         ok, cancel = QPushButton("保存"), QPushButton("取消")
         ok.setObjectName("primary")
@@ -247,19 +309,154 @@ class ModelDialog(QDialog):
         h.addWidget(ok)
         h.addWidget(cancel)
         v.addLayout(h)
+        self._account_for = account_for
+        self._url_changed()
 
-    def _ok(self):
-        for k, (name, _, _) in self.rows.items():
-            if not re.fullmatch(r"[A-Za-z0-9._\-]+", name.text().strip()):
-                QMessageBox.warning(self, "模型名称不对",
-                                    f"“{dict(MODELS)[k]}”的模型名称只能包含英文字母、数字、点、横线，"
-                                    "请从百炼模型广场复制模型代码。")
+    # ---------------- 接口
+    def _preset_changed(self, name):
+        for n, url, js in self._presets:
+            if n == name:
+                self.ed_url.setText(url)
+                self.chk_json.setChecked(js)
                 return
+
+    def _url_changed(self, *_):
+        from .apitest import preset_for
+        p = preset_for(self.ed_url.text())
+        if self.cmb_preset.currentText() != p:
+            self.cmb_preset.blockSignals(True)
+            self.cmb_preset.setCurrentText(p)
+            self.cmb_preset.blockSignals(False)
+        if self.mock:
+            self.lbl_keyhint.setText("模拟模式：不读取、不保存密钥，测试结果为模拟。")
+            return
+        k = self._stored_key()
+        self.lbl_keyhint.setText(f"这个接口已保存密钥 {mask(k)}，留空表示继续使用；填写则替换。" if k
+                                 else "这个接口还没有保存密钥，请粘贴（每个接口地址单独保存）。")
+
+    def _stored_key(self):
+        if self.mock:
+            return None
+        env = ("DASHSCOPE_API_KEY" if "dashscope" in self.ed_url.text() else "PHOTO_SORTER_API_KEY")
+        return get_api_key(env, self._account_for(self.ed_url.text().strip()))
+
+    def _key(self):
+        return self.ed_key.text().strip() or self._stored_key()
+
+    # ---------------- 模型列表
+    def fetch_models(self):
+        from .apitest import list_models
+        if self.mock:
+            names = ["mock-vl-flash", "mock-vl-plus", "mock-vl-max"]
+        else:
+            key = self._key()
+            if not key:
+                QMessageBox.information(self, "缺少密钥", "请先填写 API 密钥。")
+                return
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                names = list_models(self.ed_url.text().strip(), key)
+            except Exception as e:  # noqa: BLE001
+                QApplication.restoreOverrideCursor()
+                QMessageBox.information(self, "获取失败",
+                                        "这个服务商不提供模型列表，或密钥/地址不对。\n"
+                                        "可以直接手动填写模型名称。\n\n" + str(e)[:300])
+                return
+            QApplication.restoreOverrideCursor()
+        for name, *_ in self.rows.values():
+            cur = name.currentText()
+            name.clear()
+            name.addItems(names)
+            name.setCurrentText(cur)
+        self.lbl_result.setText(f"已获取 {len(names)} 个模型，可在下拉框中选择"
+                                "（列表包含文字模型，请选名称带 vl / vision 等的视觉模型）。")
+
+    # ---------------- 测试
+    def run_test(self, k):
+        from .apitest import TestResult, test_model
+        from .store import Store
+        if k in self._busy:
+            return
+        name, pin, pout, btn = self.rows[k]
+        model = name.currentText().strip()
+        url, js = self.ed_url.text().strip(), self.chk_json.isChecked()
+        if self.mock:
+            self._done.emit(k, TestResult(True, "测试通过（模拟模式，未真正调用接口）",
+                                          f"模型 {model}", 0.1, 300, 20))
+            return
+        key = self._key()
+        store = Store(self.settings.work_dir / "v01.db")
+        try:
+            spent, limit = store.month_spent(), float(self.settings.budget["monthly_limit_yuan"])
+        finally:
+            store.close()
+        if spent >= limit:
+            self._done.emit(k, TestResult(False, "本月预算已用完，未发起测试",
+                                          f"本月已花 {spent:.2f} 元，上限 {limit:.0f} 元。"))
+            return
+        self._busy.add(k)
+        btn.setEnabled(False)
+        btn.setText("测试中…")
+        prices = (pin.value(), pout.value())
+
+        def work():
+            res = test_model(url, key, model, js, timeout_s=60)
+            if res.input_tokens or res.output_tokens:
+                cost = (res.input_tokens * prices[0] + res.output_tokens * prices[1]) / 1e6
+                st = Store(self.settings.work_dir / "v01.db")
+                try:
+                    st.log_call("api-test", model, "", res.input_tokens, res.output_tokens,
+                                cost, res.ok)
+                finally:
+                    st.close()
+            self._done.emit(k, res)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_result(self, k, res):
+        name, pin, pout, btn = self.rows[k]
+        self._busy.discard(k)
+        btn.setEnabled(True)
+        btn.setText("测试")
+        color = "#1a7f37" if res.ok else "#cf222e"
+        extra = ""
+        if res.input_tokens or res.output_tokens:
+            cost = (res.input_tokens * pin.value() + res.output_tokens * pout.value()) / 1e6
+            extra = (f"<br>耗时 {res.latency_s:.1f} 秒，Token {res.input_tokens}+{res.output_tokens}，"
+                     f"约 {cost:.5f} 元")
+        self._results[k] = (f"<p><b>{_esc(dict(MODELS)[k])} · {_esc(name.currentText())}</b>："
+                            f"<span style='color:{color};font-weight:bold'>{'✔' if res.ok else '✘'} "
+                            f"{_esc(res.title)}</span>{extra}<br>"
+                            f"{_esc(res.detail).replace(chr(10), '<br>')}</p>")
+        self.lbl_result.setText("".join(self._results[x] for x in self.rows if x in self._results))
+
+    # ---------------- 保存
+    def _ok(self):
+        url = self.ed_url.text().strip()
+        if not re.match(r"^https?://", url):
+            QMessageBox.warning(self, "接口地址不对", "接口地址要以 https:// 开头。")
+            return
+        for k, (name, *_rest) in self.rows.items():
+            if not re.fullmatch(r"[A-Za-z0-9._:/\-]+", name.currentText().strip()):
+                QMessageBox.warning(self, "模型名称不对",
+                                    f"“{dict(MODELS)[k]}”的模型名称只能包含英文字母、数字和 . _ - / :，"
+                                    "请从服务商控制台复制模型代码。")
+                return
+        if not self.mock and self.ed_key.text().strip():
+            key = self.ed_key.text().strip()
+            if not save_api_key(key, self._account_for(url)):
+                os.environ[self.api_values()["api_key_env"]] = key
+                QMessageBox.information(self, "密钥", "本机不能使用凭据管理器，密钥仅本次打开期间有效。")
         self.accept()
 
+    def api_values(self) -> dict:
+        url = self.ed_url.text().strip().rstrip("/")
+        return {"base_url": url, "use_json_mode": self.chk_json.isChecked(),
+                "provider": self.cmb_preset.currentText(),
+                "api_key_env": "DASHSCOPE_API_KEY" if "dashscope" in url else "PHOTO_SORTER_API_KEY"}
+
     def values(self) -> dict:
-        return {k: {"name": n.text().strip(), "price_input": a.value(), "price_output": b.value()}
-                for k, (n, a, b) in self.rows.items()}
+        return {k: {"name": n.currentText().strip(), "price_input": a.value(), "price_output": b.value()}
+                for k, (n, a, b, _btn) in self.rows.items()}
 
 
 class MainWindow(QMainWindow):
@@ -311,7 +508,7 @@ class MainWindow(QMainWindow):
         a.triggered.connect(lambda: QDesktopServices.openUrl(
             QUrl("https://bailian.console.aliyun.com/")))
         m.addAction(a)
-        a = QAction("模型设置（名称、价格）…", self)
+        a = QAction("接口与模型设置（可测试）…", self)
         a.triggered.connect(self.edit_models)
         m.addAction(a)
         sub = m.addMenu("外观")
@@ -750,11 +947,11 @@ class MainWindow(QMainWindow):
         self.cmb_model.blockSignals(False)
 
     def edit_models(self):
-        dlg = ModelDialog(self.settings, self)
+        dlg = ApiDialog(self.settings, self, mock=self.mock)
         if dlg.exec() != QDialog.Accepted:
             return
         try:
-            path = save_model_settings(dlg.values())
+            path = save_model_settings(dlg.values(), dlg.api_values())
         except Exception as e:  # noqa: BLE001
             QMessageBox.critical(self, "保存失败", f"保存模型设置失败：{e}")
             return
@@ -763,7 +960,8 @@ class MainWindow(QMainWindow):
             self.org.settings = self.settings
         self._fill_models()
         self._model_changed()
-        self._log(f"模型设置已保存到 {path}")
+        self._refresh_key()
+        self._log(f"接口与模型设置已保存到 {path}")
 
     def _set_theme(self, mode: str):
         self.qs.setValue("theme", mode)
@@ -789,28 +987,30 @@ class MainWindow(QMainWindow):
     def api_key(self):
         if self.mock:
             return None
-        return get_api_key(self.settings.api.get("api_key_env", "DASHSCOPE_API_KEY"))
+        return get_api_key(self.settings.key_env, self.settings.key_account())
 
     def _refresh_key(self):
         if self.mock:                     # 模拟模式不读凭据管理器（受限会话中读取会被拒绝）
             self.lbl_key.setText("模拟模式：不需要 API 密钥")
             return
         k = self.api_key()
-        self.lbl_key.setText("密钥：" + (mask(k) if k else "未设置（工具菜单 → 设置 API 密钥）"))
+        prov = self.settings.api.get("provider") or ""
+        self.lbl_key.setText((f"{prov} · " if prov else "") + "密钥：" +
+                             (mask(k) if k else "未设置（工具 → 接口与模型设置）"))
 
     def set_key(self):
         if self.mock:
             QMessageBox.information(self, "模拟模式", "模拟模式不调用 API，不需要设置密钥。")
             return
         k, ok = QInputDialog.getText(self, "设置 API 密钥",
-                                     "粘贴阿里云百炼的 API 密钥（sk- 开头）：\n"
+                                     f"粘贴接口 {self.settings.api.get('base_url', '')} 的 API 密钥：\n"
                                      "密钥保存在 Windows 凭据管理器，不会写进任何文件。",
                                      QLineEdit.Password)
         if ok and k.strip():
-            if save_api_key(k.strip()):
+            if save_api_key(k.strip(), self.settings.key_account()):
                 QMessageBox.information(self, "已保存", "密钥已保存。")
             else:
-                os.environ[self.settings.api.get("api_key_env", "DASHSCOPE_API_KEY")] = k.strip()
+                os.environ[self.settings.key_env] = k.strip()
                 QMessageBox.information(self, "已保存", "本机不支持凭据管理器，密钥仅本次打开期间有效。")
             self._refresh_key()
 

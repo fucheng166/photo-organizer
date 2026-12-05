@@ -409,6 +409,20 @@ def run(out: Path) -> Checker:
                                          for i, b in wx.items()), "")
     w.grab().save(str(shots / "5_撤销后.png"))
 
+    # ================= 7b. 接口与模型设置窗口（模拟模式测试按钮）=================
+    from .apitest import make_test_image
+    from .gui_main import ApiDialog
+    data_url, code = make_test_image()
+    dlg = ApiDialog(w.settings, w, mock=True)
+    dlg.show()
+    dlg.run_test("flash")
+    app.processEvents()
+    dlg.grab().save(str(shots / "7_接口与模型设置.png"))
+    ck.check("接口与模型设置窗口可打开，测试按钮可用；测试图可生成",
+             "测试通过" in dlg.lbl_result.text() and len(data_url) > 1000 and code.startswith("PS-"),
+             re.sub(r"<[^>]+>", "", dlg.lbl_result.text())[:120])
+    dlg.reject()
+
     # ================= 8. 深色主题下的提示条 =================
     from . import theme
     w.grab().save(str(shots / "6_浅色主题_主窗口.png"))

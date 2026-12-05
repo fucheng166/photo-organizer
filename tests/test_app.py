@@ -1,4 +1,5 @@
 """V0.1 图形界面流程相关测试（自动生成分类、测试流程、推荐方案、窗口冒烟测试）。"""
+import json
 import os
 import sys
 import time
@@ -243,6 +244,55 @@ def test_model_settings_and_theme(tmp_path, monkeypatch):
     assert theme.apply_theme(app, "dark") is True and theme.is_dark()
     assert theme.apply_theme(app, "light") is False
     assert "QPushButton#primary" in app.styleSheet()
-    dlg = g.ModelDialog(s1)
-    dlg.rows["flash"][0].setText("qwen3.7-flash")
+    dlg = g.ApiDialog(s1, mock=True)
     assert dlg.values()["max"]["name"] == "qwen3.9-plus"
+    dlg.cmb_preset.setCurrentText("硅基流动 SiliconFlow")
+    a = dlg.api_values()
+    assert a["base_url"] == "https://api.siliconflow.cn/v1" and a["use_json_mode"] is False
+    assert a["api_key_env"] == "PHOTO_SORTER_API_KEY" and "api_key" not in a
+    dlg.run_test("flash")                                   # 模拟模式：不联网
+    app.processEvents()
+    assert "测试通过" in dlg.lbl_result.text()
+    p2 = cfg.save_model_settings(dlg.values(), a)
+    s2 = cfg.load_settings()
+    assert s2.api["base_url"] == "https://api.siliconflow.cn/v1"
+    assert s2.key_account() == "api-key:api.siliconflow.cn"
+    assert "sk-" not in p2.read_text(encoding="utf-8")
+    with pytest.raises(ValueError):
+        cfg.save_model_settings({}, {"api_key": "sk-123"})
+
+
+def test_api_test_function(monkeypatch):
+    """测试按钮背后的逻辑：读出测试图文字 → 通过；读不出 → 可能不支持图片；404/401 → 对应提示。"""
+    import httpx
+    import photo_sorter.apitest as at
+    from photo_sorter.vlm import OpenAICompatClient
+
+    def client(handler):
+        c = OpenAICompatClient("https://x/v1", "sk-test", max_retries=0)
+        c._http = httpx.Client(transport=httpx.MockTransport(handler))
+        return c
+
+    def ok_reply(req):
+        body = json.loads(req.content)
+        assert body["messages"][0]["content"][0]["type"] == "image_url"
+        return httpx.Response(200, json={"choices": [{"message": {"content":
+            json.dumps({"shape": "圆形", "color": "红色", "text": "PS-1234"})}}],
+            "usage": {"prompt_tokens": 300, "completion_tokens": 20}})
+
+    real = at.make_test_image
+    data_url, code = real()
+    assert data_url.startswith("data:image/jpeg;base64,") and code.startswith("PS-")
+    monkeypatch.setattr(at, "make_test_image", lambda: (data_url, "PS-1234"))
+    r = at.test_model("https://x/v1", "sk", "m", client=client(ok_reply))
+    assert r.ok and r.input_tokens == 300
+    r = at.test_model("https://x/v1", "sk", "m", client=client(lambda req: httpx.Response(
+        200, json={"choices": [{"message": {"content": "我看不到图片"}}]})))
+    assert not r.ok and "不支持图片" in r.detail
+    r = at.test_model("https://x/v1", "sk", "nope", client=client(lambda req: httpx.Response(
+        404, json={"error": {"message": "Model not exist."}})))
+    assert not r.ok and "模型名称" in r.title
+    r = at.test_model("https://x/v1", "sk", "m", client=client(lambda req: httpx.Response(
+        401, json={"error": {"message": "Invalid API-key"}})))
+    assert not r.ok and "密钥" in r.title
+    assert not at.test_model("https://x/v1", "", "m").ok

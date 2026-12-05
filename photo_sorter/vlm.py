@@ -76,8 +76,8 @@ class OpenAICompatClient:
                     extra = 1
                     continue
                 if r.status_code == 404:
-                    msg = (f"模型名称“{model.name}”在百炼上不存在（{msg}）。"
-                           f"请核对程序文件夹 config\\settings.yaml 里的模型名称")
+                    msg = (f"模型名称“{model.name}”在服务商处不存在（{msg}）。"
+                           "请在“工具 → 接口与模型设置”里核对模型名称并点“测试”")
                 retryable = r.status_code in (408, 429) or r.status_code >= 500
                 last = ApiError(f"HTTP {r.status_code}: {msg}", retryable=retryable)
             if not last.retryable or attempt >= self.max_retries + extra:

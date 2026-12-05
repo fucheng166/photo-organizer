@@ -20,6 +20,15 @@ except ImportError:  # pragma: no cover
     KeyringError = Exception
 
 
+def account_for(base_url: str | None) -> str:
+    """每个接口地址单独保存一把密钥。阿里云百炼沿用旧的保存名，升级后不用重新输入。"""
+    from urllib.parse import urlparse
+    host = (urlparse(base_url or "").hostname or "").lower()
+    if not host or host == "dashscope.aliyuncs.com":
+        return ACCOUNT
+    return f"api-key:{host}"
+
+
 def _backend_ok() -> bool:
     if keyring is None:
         return False
@@ -34,12 +43,12 @@ def keyring_available() -> bool:
     return _backend_ok()
 
 
-def get_api_key(env_name: str = "DASHSCOPE_API_KEY") -> str | None:
+def get_api_key(env_name: str = "DASHSCOPE_API_KEY", account: str = ACCOUNT) -> str | None:
     """读取密钥。凭据管理器任何异常（如受限会话中的 CredRead: WinError 5 拒绝访问）
     都不能让程序退出：记录日志后改用环境变量。"""
     if _backend_ok():
         try:
-            v = keyring.get_password(SERVICE, ACCOUNT)
+            v = keyring.get_password(SERVICE, account)
             if v:
                 return v
         except Exception as e:  # noqa: BLE001  pywintypes.error / OSError / KeyringError
@@ -47,23 +56,23 @@ def get_api_key(env_name: str = "DASHSCOPE_API_KEY") -> str | None:
     return os.environ.get(env_name) or None
 
 
-def save_api_key(key: str) -> bool:
+def save_api_key(key: str, account: str = ACCOUNT) -> bool:
     """保存到系统凭据管理器；不可用时返回 False。"""
     key = (key or "").strip()
     if not key or not _backend_ok():
         return False
     try:
-        keyring.set_password(SERVICE, ACCOUNT, key)
+        keyring.set_password(SERVICE, account, key)
         return True
     except Exception as e:  # noqa: BLE001
         log.warning("写入凭据管理器失败：%s", type(e).__name__)
         return False
 
 
-def delete_api_key() -> None:
+def delete_api_key(account: str = ACCOUNT) -> None:
     if _backend_ok():
         try:
-            keyring.delete_password(SERVICE, ACCOUNT)
+            keyring.delete_password(SERVICE, account)
         except Exception:
             pass
 

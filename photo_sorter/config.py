@@ -100,9 +100,17 @@ class Settings:
             raise KeyError(f"未知模型档案 {key!r}，可选：{list(self.models)}")
         return self.models[key]
 
+    @property
+    def key_env(self) -> str:
+        return self.api.get("api_key_env", "DASHSCOPE_API_KEY")
+
+    def key_account(self) -> str:
+        from .secret_store import account_for
+        return account_for(self.api.get("base_url"))
+
     def api_key(self) -> str | None:
         from .secret_store import get_api_key
-        return get_api_key(self.api.get("api_key_env", "DASHSCOPE_API_KEY"))
+        return get_api_key(self.key_env, self.key_account())
 
 
 def _resolve(p: str | Path) -> Path:
@@ -140,10 +148,11 @@ def user_settings_path() -> Path:
     return app_dir() / "config" / "settings.yaml"
 
 
-def save_model_settings(models: dict[str, dict]) -> Path:
-    """保存三档模型的名称和价格到 程序目录/config/settings.yaml（其他设置保持不变）。
+def save_model_settings(models: dict[str, dict], api: dict | None = None) -> Path:
+    """保存接口和三档模型设置到 程序目录/config/settings.yaml（其他设置保持不变）。
 
     models: {"flash": {"name":..., "price_input":..., "price_output":...}, ...}
+    api: 可选，{"base_url":..., "use_json_mode":..., "provider":...}（不含密钥，密钥只进凭据管理器）
     """
     src = _default_config("settings")
     raw = yaml.safe_load(Path(src).read_text(encoding="utf-8"))
@@ -152,10 +161,16 @@ def save_model_settings(models: dict[str, dict]) -> Path:
         m.update(name=str(v["name"]).strip(), price_input=float(v["price_input"]),
                  price_output=float(v["price_output"]))
         raw["models"][k] = m
+    if api:
+        bad = [k for k in api if "key" in k.lower() and k != "api_key_env"]
+        if bad:
+            raise ValueError("密钥不能写入配置文件")
+        raw["api"].update(api)
     dst = user_settings_path()
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_suffix(".tmp")
-    tmp.write_text("# 由“工具 → 模型设置”保存；价格单位：元/百万 Token，请按阿里云官方价格页核实\n"
+    tmp.write_text("# 由“工具 → 接口与模型设置”保存；价格单位：元/百万 Token，请按服务商官方价格页核实\n"
+                   "# API 密钥不保存在这里（保存在 Windows 凭据管理器）\n"
                    + yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
     tmp.replace(dst)
     return dst

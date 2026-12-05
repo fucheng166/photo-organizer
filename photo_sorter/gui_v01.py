@@ -217,8 +217,7 @@ class MainWindow(QMainWindow):
         return g
 
     def api_key(self):
-        return self._session_key or get_api_key(self.settings.api.get("api_key_env",
-                                                                      "DASHSCOPE_API_KEY"))
+        return self._session_key or get_api_key(self.settings.key_env, self.settings.key_account())
 
     def _refresh_key_status(self):
         k = self.api_key()
@@ -228,7 +227,7 @@ class MainWindow(QMainWindow):
         k = self.ed_key.text().strip()
         if not k:
             return
-        if save_api_key(k):
+        if save_api_key(k, self.settings.key_account()):
             self._session_key = None
             msg = "已保存到 Windows 凭据管理器，下次打开软件无需重新填写。"
         else:
