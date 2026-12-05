@@ -199,3 +199,45 @@ def test_max_seq():
     names = ["A_工序_20261201_001.jpg", "A_工序_20261201_007(2).jpg", "A_工序_20261202_009.jpg"]
     assert _max_seq(names, "A_工序_20261201_\0") == 7
     assert _max_seq(names, "B_\0") == 0
+
+
+def test_standard_tree_bundled_and_create(tmp_path):
+    """内置标准目录树和业主要求都能读到；在空文件夹中只建文件夹。"""
+    from photo_sorter.tree import load_requirements, standard_tree_text
+    assert len(load_requirements()) > 50
+    std = ArchiveTree.from_text(standard_tree_text())
+    assert {"风力发电机组", "集电线路", "道路工程"} <= set(std.categories)
+    d = tmp_path / "空文件夹"
+    d.mkdir()
+    (d / "说明.txt").write_text("x", encoding="utf-8")
+    assert not ArchiveTree.scan(d).has_folders()
+    n = std.create_dirs(d)
+    assert n > 1000 and (d / "风力发电机组" / "AG41" / "基础浇筑").is_dir()
+    assert (d / "说明.txt").read_text(encoding="utf-8") == "x"
+    assert std.create_dirs(d) == 0            # 再建一次不重复
+    t = ArchiveTree.scan(d)
+    assert t.has_folders() and t.resolve("风力发电机组", "AG41", None, "基础浇筑").status == "ok"
+
+
+def test_spec_change_marks_rerecognize(env, tmp_path):
+    """换了归档目录（目录树词表变化）后，旧识别结果自动作废并可重新识别；人工改过的保留。"""
+    org, archive, src = env
+    empty = tmp_path / "空归档"
+    empty.mkdir()
+    o2 = Organizer(empty, org.settings, mock=True)
+    o2._mock_response = org._mock_response
+    o2.add_sources([src], progress=lambda m: None)
+    o2.recognize(progress=lambda m: None)
+    assert not o2.pending_items()
+    assert all(it.decision == REVIEW for it in o2.items if it.status == "recognized")
+    o2.items[0].user_edited = True
+    items = o2.items
+    n_rec = sum(1 for it in items if it.status == "recognized")
+    o2.close()
+    n = org.adopt(items)
+    assert n >= len(TRUTH)
+    pend = org.pending_items()
+    assert len(pend) == n_rec - 1 and items[0] not in pend     # 人工改过的不重识别
+    org.recognize(progress=lambda m: None)
+    it = {x.name: x for x in org.items}
+    assert it["a2.jpg"].decision == READY and it["a2.jpg"].target_dir == "风力发电机组/WN05/塔筒吊装"

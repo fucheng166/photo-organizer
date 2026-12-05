@@ -8,8 +8,9 @@ ROOT = Path(SPECPATH).parent
 a = Analysis(
     [str(ROOT / "run_app.py")],
     pathex=[str(ROOT)],
-    datas=[(str(ROOT / "config" / "settings.example.yaml"), "config"),
-           (str(ROOT / "config" / "categories.example.yaml"), "config")],
+    # config 目录下的所有资源（设置样例、业主工序要求、标准目录树）都要打包进去
+    datas=[(str(f), "config") for f in sorted((ROOT / "config").iterdir())
+           if f.suffix in (".yaml", ".txt")],
     hiddenimports=collect_submodules("keyring.backends") + ["pillow_heif"],
     excludes=["tkinter", "matplotlib", "pytest", "IPython", "numpy", "lxml"],
 )

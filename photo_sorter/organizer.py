@@ -97,6 +97,7 @@ class Item:
     new_dirs: list[str] = field(default_factory=list)
     user_edited: bool = False
     archived_to: str | None = None
+    spec_key: str | None = None    # 识别时使用的提示词标识（含目录树词表），变了就要重新识别
 
     # 供识别模块使用的字段名
     def as_photo(self) -> dict:
@@ -134,6 +135,38 @@ class Organizer:
     def reload_tree(self):
         self.tree = ArchiveTree.scan(self.root)
         self.spec = archive_spec(self.tree)
+        self.refresh_stale()
+
+    def adopt(self, items: list[Item]) -> int:
+        """换了归档目录后，把还没归档的照片接过来（识别结果按新目录树判断是否需重新识别）。"""
+        have = {it.sha256 for it in self.items}
+        n = 0
+        for it in items:
+            if it.status == "dup_archive" or it.archived_to or it.sha256 in have:
+                continue
+            it.target_dir = it.new_name = None
+            it.new_dirs = []
+            self.items.append(it)
+            have.add(it.sha256)
+            n += 1
+        self.refresh_stale()
+        return n
+
+    def refresh_stale(self) -> int:
+        """目录树/词表变化后，之前的识别结果是按旧词表做的：未人工修改的照片改为待识别。
+        若新词表下已有缓存结果则直接沿用（不花钱）。"""
+        n = 0
+        for it in self.items:
+            if it.status == "recognized" and it.spec_key != self.spec.key and not it.user_edited:
+                it.status, it.ai = "new", None
+                it.category = it.location = it.sub_part = it.process = None
+                n += 1
+        self._apply_cached_results()
+        self.plan()
+        return n
+
+    def recognized_count(self) -> int:
+        return sum(1 for it in self.items if it.status == "recognized")
 
     # ------------------------------------------------------------------ 已归档照片索引
     def index_archive(self, progress=print) -> int:
@@ -318,6 +351,7 @@ class Organizer:
             if r["status"] == "ok":
                 it.ai = json.loads(r["result_json"])
                 it.status = "recognized"
+                it.spec_key = self.spec.key
                 if not it.user_edited:
                     it.category = it.ai.get("category")
                     it.location = it.ai.get("location")
@@ -487,7 +521,8 @@ class Organizer:
     def counts(self) -> dict:
         c = {k: 0 for k in DECISION_TEXT}
         for it in self.items:
-            c[it.decision] = c.get(it.decision, 0) + 1
+            if it.status != "new":           # 未识别的单独计数，不算进“放复核区”
+                c[it.decision] = c.get(it.decision, 0) + 1
         c["total"] = len(self.items)
         c["unrecognized"] = sum(1 for it in self.items if it.status == "new")
         return c
@@ -502,7 +537,7 @@ class Organizer:
         review_sub = f"{REVIEW_DIR}/{time.strftime('%Y%m%d-%H%M')}"
         todo = [it for it in self.items if it.decision == READY or
                 (self.review_unresolved and it.decision in (CONFIRM, REVIEW)
-                 and it.status != "unreadable")]
+                 and it.status not in ("unreadable", "new"))]     # 未识别的留在列表里，等识别
         for i, it in enumerate(todo, 1):
             to_review = it.decision != READY
             tdir = review_sub if to_review else it.target_dir
@@ -681,9 +716,10 @@ class Organizer:
         if data.get("root") != str(self.root):
             return 0
         self.template = data.get("template") or DEFAULT_TEMPLATE
-        self.items = [Item(**d) for d in data.get("items", []) if Path(d["src"]).exists()]
-        self._apply_cached_results()
-        self.plan()
+        fields = set(Item.__dataclass_fields__)
+        self.items = [Item(**{k: v for k, v in d.items() if k in fields})
+                      for d in data.get("items", []) if Path(d["src"]).exists()]
+        self.refresh_stale()
         return len(self.items)
 
 

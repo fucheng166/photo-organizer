@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
 from . import __version__
 from .config import load_settings
 from .gui_v01 import Worker
+from .tree import ArchiveTree, standard_tree_text
 from .organizer import (CONFIRM, DECISION_TEXT, DEFAULT_TEMPLATE, DONE, READY, REVIEW, SKIP,
                         TEMPLATE_HELP, Organizer)
 from .secret_store import get_api_key, mask, save_api_key
@@ -318,8 +319,12 @@ class MainWindow(QMainWindow):
             self.open_archive(Path(d))
 
     def open_archive(self, path: Path, restore: bool = False):
+        carry = []
         if self.org:
+            carry = [it for it in self.org.items if it.decision != DONE]
             self.org.close()
+        if not restore:
+            self._maybe_create_tree(path)
         try:
             self.org = Organizer(path, self.settings, mock=self.mock,
                                  model_key=self.cmb_model.currentData())
@@ -333,10 +338,37 @@ class MainWindow(QMainWindow):
         n = self.org.load_batch() if restore else 0
         if n:
             self._log(f"已恢复上次未归档完的 {n} 张照片。")
+        if carry:
+            n = self.org.adopt(carry)
+            stale = self.org.counts()["unrecognized"]
+            if n:
+                self._log(f"已保留列表中的 {n} 张照片" +
+                          (f"，其中 {stale} 张因归档目录变化需重新识别（点 ③ 开始识别）" if stale else ""))
         self.refresh_table()
         self._start(lambda progress: self.org.index_archive(progress), on_done=lambda n: (
             self._log(f"归档目录已读取：已有照片 {n} 张（用于识别重复照片）"),
             self._show_tree_summary()))
+
+    def _maybe_create_tree(self, path: Path):
+        """选的是空文件夹（没有目录树）时，提供一键创建内置的标准目录树。"""
+        try:
+            tree = ArchiveTree.scan(path, requirements=[])
+        except OSError:
+            return
+        if tree.has_folders():
+            return
+        std = ArchiveTree.from_text(standard_tree_text(), requirements=[])
+        if not std.has_folders():
+            return
+        r = QMessageBox.question(
+            self, "这个文件夹里没有目录树",
+            f"“{path}”里还没有归档用的文件夹。\n\n"
+            "要在这里按标准目录树（888工序见证照片：风力发电机组 / 集电线路 / 道路工程 …）"
+            "自动建好文件夹吗？\n\n只会新建空文件夹，不会动任何已有文件。\n"
+            "选“否”则不建，但这样 AI 无法判断照片该放哪里。")
+        if r == QMessageBox.Yes:
+            n = std.create_dirs(path)
+            self._log(f"已按标准目录树新建 {n} 个文件夹。")
 
     def _show_tree_summary(self):
         if not self.org:
@@ -347,7 +379,9 @@ class MainWindow(QMainWindow):
         for c, n_units, n_photos in self.org.tree.summary():
             parts.append(f"{c} {n_units} {unit_word.get(c, '个位置')}")
             total += n_photos
-        procs = sum(len(self.org.tree.processes(c)) for c in self.org.tree.categories)
+        procs = len({p for c in self.org.tree.categories for p in self.org.tree.processes(c)})
+        if not self.org.tree.has_folders():
+            parts = ["⚠ 这个文件夹里没有目录树，请重新选择"]
         self.lbl_tree.setText("　·　".join(parts) + f"　·　已有照片 {total:,} 张"
                               f"　·　工序词表 {procs} 项（含业主要求）")
         self.ed_cat.blockSignals(True)
@@ -446,8 +480,24 @@ class MainWindow(QMainWindow):
             self._refresh_key()
 
     def start_recognize(self):
-        if not self.org or not self.org.pending_items():
-            QMessageBox.information(self, "提示", "没有需要识别的照片。请先在 ② 添加照片。")
+        if not self.org:
+            QMessageBox.information(self, "提示", "请先在 ① 选择归档目录。")
+            return
+        if not self.org.pending_items():
+            if not self.org.items:
+                QMessageBox.information(self, "提示", "列表是空的。请先在 ② 添加照片。")
+            else:
+                QMessageBox.information(
+                    self, "提示",
+                    f"列表里的照片都已经识别过了（{self.org.recognized_count()} 张），不用再识别。\n\n"
+                    "请在 ④ 检查结果：认错的选中后在右侧修改，然后点 ⑤“确认归档”。\n"
+                    "（如果换了归档目录或目录树有变化，软件会自动把需要重新识别的照片标成“待识别”。）")
+            return
+        if not self.org.tree.has_folders():
+            QMessageBox.warning(self, "归档目录是空的",
+                                "当前归档目录里没有目录树，AI 无法判断照片该放哪个文件夹，"
+                                "所有照片都会放进人工复核区。\n\n请先在 ① 重新选择已建好目录树的文件夹，"
+                                "或选择空文件夹后按提示创建标准目录树。")
             return
         if not self.mock and not self.api_key():
             self.set_key()
@@ -482,12 +532,15 @@ class MainWindow(QMainWindow):
             r = self.table.rowCount()
             self.table.insertRow(r)
             self._rows.append(i)
-            vals = [DECISION_TEXT.get(it.decision, it.decision), it.name, it.category or "",
+            state = ("待识别" if it.status == "new" else "识别失败" if it.status == "failed"
+                     else DECISION_TEXT.get(it.decision, it.decision))
+            vals = [state, it.name, it.category or "",
                     it.location or "", it.sub_part or "", it.process or "", it.date or "",
                     it.archived_to and Path(it.archived_to).name or it.new_name or "",
                     it.archived_to and str(Path(it.archived_to).parent) or it.target_dir or "",
                     "；".join(it.notes)]
-            color = QBrush(QColor(COLORS.get(it.decision, "#ffffff")))
+            color = QBrush(QColor("#eeeeee" if it.status == "new"
+                                  else COLORS.get(it.decision, "#ffffff")))
             for c, v in enumerate(vals):
                 cell = QTableWidgetItem(v)
                 if c == 0:
@@ -503,7 +556,7 @@ class MainWindow(QMainWindow):
         self.lbl_counts.setText(
             f"共 {c['total']} 张：可归档 {c[READY]}，需确认 {c[CONFIRM]}，放复核区 {c[REVIEW]}，"
             f"跳过 {c[SKIP]}，已归档 {c[DONE]}" +
-            (f"；未识别 {c['unrecognized']}" if c["unrecognized"] else ""))
+            (f"；待识别 {c['unrecognized']}（点 ③ 开始识别）" if c["unrecognized"] else ""))
         self.lbl_items.setText(f"列表中 {c['total']} 张")
         self._refresh_est()
         self._set_enabled()

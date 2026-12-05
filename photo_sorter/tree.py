@@ -125,6 +125,12 @@ def load_requirements(path: Path | None = None) -> list[Requirement]:
     return out
 
 
+def standard_tree_text() -> str:
+    """内置的标准目录树（888工序见证照片），用于在空文件夹里一键建好目录。"""
+    p = bundle_dir() / "config" / "标准目录树.txt"
+    return p.read_text(encoding="utf-8-sig") if p.exists() else ""
+
+
 # ---------------- 目录树 ----------------
 
 @dataclass
@@ -176,6 +182,24 @@ class ArchiveTree:
             stack.append(node)
         t.requirements = requirements if requirements is not None else load_requirements()
         return t
+
+    def has_folders(self) -> bool:
+        """归档目录里是否已经有目录树（至少有一个大类文件夹）。"""
+        return bool(self.top.children)
+
+    def create_dirs(self, root: Path) -> int:
+        """在 root 下按本目录树建文件夹（只建文件夹，已存在的跳过，不碰任何文件）。返回新建数量。"""
+        n = 0
+        stack = [(self.top, Path(root))]
+        while stack:
+            node, path = stack.pop()
+            for child in node.children.values():
+                d = path / _clean_dirname(child.name)
+                if not d.exists():
+                    d.mkdir(parents=True)
+                    n += 1
+                stack.append((child, d))
+        return n
 
     def _ensure(self, parts) -> Node:
         n = self.top
