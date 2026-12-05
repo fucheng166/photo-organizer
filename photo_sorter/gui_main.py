@@ -13,9 +13,10 @@ import threading
 from pathlib import Path
 
 from PIL import Image, ImageOps
-from PySide6.QtCore import QSettings, Qt, QThread, QUrl
-from PySide6.QtGui import QAction, QBrush, QColor, QDesktopServices, QFont, QImage, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
+from PySide6.QtCore import QEvent, QItemSelectionModel, QSettings, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import (QAction, QBrush, QColor, QCursor, QDesktopServices, QFont, QImage,
+                           QPixmap)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
                                QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout,
                                QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
                                QMessageBox, QProgressBar, QPushButton, QScrollArea,
@@ -26,17 +27,136 @@ from . import __version__
 from .config import load_settings
 from .gui_v01 import Worker
 from .tree import ArchiveTree, standard_tree_text
-from .organizer import (CONFIRM, DECISION_TEXT, DEFAULT_TEMPLATE, DONE, READY, REVIEW, SKIP,
-                        TEMPLATE_HELP, Organizer)
+from .organizer import (CONFIRM, DECISION_TEXT, DEFAULT_TEMPLATE, DONE, FINISHED, READY,
+                        REVIEW, SENT, SKIP, TEMPLATE_HELP, Organizer)
 from .secret_store import get_api_key, mask, save_api_key
 
 COLORS = {READY: "#d4edda", CONFIRM: "#fff3cd", REVIEW: "#f8d7da", SKIP: "#e2e3e5",
-          DONE: "#cce5ff"}
+          DONE: "#cce5ff", SENT: "#e6d8f5", "new": "#eeeeee"}
 MODELS = [("plus", "标准模型（推荐）"), ("flash", "低价模型"), ("max", "高级模型")]
 COLS = ["状态", "原文件名", "大类", "位置", "子部位", "工序", "拍摄日期", "新文件名", "目标文件夹",
         "说明"]
-FILTERS = [("全部", None), ("可归档", READY), ("需确认", CONFIRM), ("放复核区", REVIEW),
-           ("跳过（重复等）", SKIP), ("已归档", DONE)]
+NOTE_COL = len(COLS) - 1
+# 各列（最小宽度, 最大宽度）：按内容自动调整但不超过上限，长说明不挤占关键列
+COL_W = {0: (100, 130), 1: (120, 220), 2: (84, 110), 3: (64, 120), 4: (52, 70), 5: (100, 190),
+         6: (88, 96), 7: (150, 250), 8: (150, 240)}
+NOTE_W = 180
+FILTERS = [("全部", None), ("待识别", "new"), ("可归档", READY), ("需确认", CONFIRM),
+           ("放复核区", REVIEW), ("跳过（重复/损坏）", SKIP), ("已正式归档", DONE),
+           ("已送人工复核", SENT)]
+SKIP_TEXT = {"unreadable": "损坏·跳过", "dup_batch": "批内重复·跳过", "dup_archive": "库存重复·跳过"}
+
+
+def state_text(it) -> str:
+    if it.status == "new":
+        return "待识别"
+    if it.status in SKIP_TEXT and it.decision == SKIP:
+        return SKIP_TEXT[it.status]
+    if it.status == "failed" and it.decision == REVIEW:
+        return "识别失败"
+    return DECISION_TEXT.get(it.decision, it.decision)
+
+
+def filter_match(it, want) -> bool:
+    if want is None:
+        return True
+    if want == "new":
+        return it.status == "new"
+    return it.status != "new" and it.decision == want
+
+
+class ClickableLabel(QLabel):
+    clicked = Signal()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()
+        super().mouseReleaseEvent(e)
+
+
+class ImageViewer(QDialog):
+    """大图查看：适应窗口 / 原始大小，滚轮缩放，按住左键拖动。用于看清水印。"""
+
+    def __init__(self, path: str, title: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.pm = load_preview(path, max_side=8000)
+        self.scale = 1.0
+        self.fit = True
+        self._drag = None
+        v = QVBoxLayout(self)
+        h = QHBoxLayout()
+        for text, fn in (("适应窗口", self.do_fit), ("原始大小", lambda: self.zoom_to(1.0)),
+                         ("放大", lambda: self.zoom_to(self.scale * 1.25)),
+                         ("缩小", lambda: self.zoom_to(self.scale / 1.25))):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            h.addWidget(b)
+        self.lbl_zoom = QLabel("")
+        h.addWidget(self.lbl_zoom)
+        h.addStretch(1)
+        h.addWidget(QLabel("滚轮缩放，按住左键拖动，Esc 关闭"))
+        v.addLayout(h)
+        self.area = QScrollArea()
+        self.area.setAlignment(Qt.AlignCenter)
+        self.area.setStyleSheet("background:#222;")
+        self.img = QLabel("无法预览" if self.pm is None else "")
+        self.img.setAlignment(Qt.AlignCenter)
+        self.area.setWidget(self.img)
+        self.area.viewport().installEventFilter(self)
+        v.addWidget(self.area, 1)
+        scr = (parent.screen() if parent else QApplication.primaryScreen()).availableGeometry()
+        self.resize(int(scr.width() * 0.85), int(scr.height() * 0.85))
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        QTimer.singleShot(0, self.do_fit)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self.fit:
+            self.do_fit()
+
+    def do_fit(self):
+        if not self.pm:
+            return
+        vp = self.area.viewport().size()
+        s = min(vp.width() / self.pm.width(), vp.height() / self.pm.height())
+        self._apply(s)
+        self.fit = True
+
+    def zoom_to(self, s: float):
+        if self.pm:
+            self.fit = False
+            self._apply(max(0.05, min(s, 8.0)))
+
+    def _apply(self, s: float):
+        self.scale = s
+        sz = self.pm.size() * s
+        self.img.setPixmap(self.pm.scaled(sz, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        self.img.resize(sz)
+        self.lbl_zoom.setText(f"{s * 100:.0f}%（原图 {self.pm.width()}×{self.pm.height()}）")
+
+    def eventFilter(self, obj, e):
+        t = e.type()
+        if t == QEvent.Wheel and self.pm:
+            self.zoom_to(self.scale * (1.25 if e.angleDelta().y() > 0 else 0.8))
+            return True
+        if t == QEvent.MouseButtonPress and e.button() == Qt.LeftButton:
+            self._drag = e.position().toPoint()
+            self.area.viewport().setCursor(QCursor(Qt.ClosedHandCursor))
+            return True
+        if t == QEvent.MouseMove and self._drag is not None:
+            p = e.position().toPoint()
+            d = p - self._drag
+            self._drag = p
+            self.area.horizontalScrollBar().setValue(self.area.horizontalScrollBar().value() - d.x())
+            self.area.verticalScrollBar().setValue(self.area.verticalScrollBar().value() - d.y())
+            return True
+        if t == QEvent.MouseButtonRelease:
+            self._drag = None
+            self.area.viewport().unsetCursor()
+        return super().eventFilter(obj, e)
 
 
 def load_preview(path: str, max_side: int = 900) -> QPixmap | None:
@@ -72,10 +192,15 @@ class MainWindow(QMainWindow):
         central = QWidget()
         lay = QVBoxLayout(central)
         if mock:
-            w = QLabel("当前为模拟模式：不调用 API、不花钱，识别结果是随机的，仅用于熟悉操作。"
-                       "模拟模式下“确认归档”会真的复制文件，请用测试文件夹练习。")
+            w = QLabel("模拟模式：不调用 API，本次费用 ¥0（识别结果是随机的，仅用于熟悉操作）。"
+                       "注意：“确认归档”会真的把照片复制写入所选归档目录，请用测试目录练习。")
+            w.setObjectName("mockBanner")
             w.setWordWrap(True)
-            w.setStyleSheet("background:#fff3cd;padding:6px;border-radius:4px;")
+            # 明确指定文字颜色：深色主题下默认白字在浅黄底上看不清
+            w.setStyleSheet("QLabel#mockBanner{background:#fff3cd;color:#3d2e00;"
+                            "border:1px solid #d9b44a;padding:6px;border-radius:4px;"
+                            "font-weight:bold;}")
+            self.banner = w
             lay.addWidget(w)
         lay.addWidget(self._build_top())
         lay.addWidget(self._build_center(), 1)
@@ -124,7 +249,7 @@ class MainWindow(QMainWindow):
         h.addWidget(self.lbl_root, 1)
         v.addLayout(h)
         self.lbl_tree = QLabel("")
-        self.lbl_tree.setStyleSheet("color:#555;margin-left:32px;")
+        self.lbl_tree.setStyleSheet("margin-left:32px;")
         v.addWidget(self.lbl_tree)
         # ② 待整理照片
         h = QHBoxLayout()
@@ -163,7 +288,6 @@ class MainWindow(QMainWindow):
         self.lbl_est = QLabel("")
         h.addWidget(self.lbl_est, 1)
         self.lbl_key = QLabel("")
-        self.lbl_key.setStyleSheet("color:#555;")
         h.addWidget(self.lbl_key)
         v.addLayout(h)
         h = QHBoxLayout()
@@ -212,21 +336,47 @@ class MainWindow(QMainWindow):
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.horizontalHeader().setMinimumSectionSize(40)
+        self.table.setTextElideMode(Qt.ElideMiddle)       # 路径/文件名保留首尾
+        self.table.setWordWrap(False)
+        for c, (lo, _) in COL_W.items():
+            self.table.setColumnWidth(c, lo)
+        self.table.setColumnWidth(NOTE_COL, NOTE_W)
+        self._size_sig = None
         self.table.itemSelectionChanged.connect(self.show_detail)
         lv.addWidget(self.table)
-        lv.addWidget(QLabel("提示：按住 Ctrl 或 Shift 可多选，在右侧一次修改多张。"))
+        lv.addWidget(QLabel("提示：按住 Ctrl 或 Shift 可多选，在右侧一次修改多张；"
+                            "完整说明和拟归档路径显示在右侧。"))
         sp.addWidget(left)
 
         right = QWidget()
         rv = QVBoxLayout(right)
         rv.setContentsMargins(4, 0, 0, 0)
-        self.lbl_img = QLabel("选择左侧照片查看")
+        self.lbl_img = ClickableLabel("选择左侧照片查看")
         self.lbl_img.setAlignment(Qt.AlignCenter)
-        self.lbl_img.setMinimumSize(360, 270)
+        self.lbl_img.setMinimumSize(360, 240)
         self.lbl_img.setStyleSheet("background:#222;color:#aaa;")
+        self.lbl_img.setCursor(QCursor(Qt.PointingHandCursor))
+        self.lbl_img.setToolTip("点击查看大图（看清水印）")
+        self.lbl_img.clicked.connect(self.open_viewer)
         # 忽略图片自身尺寸，避免放入大图后把下方文字挤压/重叠
         self.lbl_img.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         rv.addWidget(self.lbl_img, 3)
+        h = QHBoxLayout()
+        self.btn_view = QPushButton("查看大图")
+        self.btn_view.clicked.connect(self.open_viewer)
+        h.addWidget(QLabel("点击图片可放大看水印"))
+        h.addStretch(1)
+        h.addWidget(self.btn_view)
+        rv.addLayout(h)
+        # 拟归档去向：完整路径 + 新文件名（修改字段时实时预览）
+        self.lbl_dest = QLabel("")
+        self.lbl_dest.setObjectName("destBox")
+        self.lbl_dest.setWordWrap(True)
+        self.lbl_dest.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_dest.setStyleSheet("QLabel#destBox{background:#eef5ff;color:#102a43;"
+                                    "border:1px solid #9ec5fe;border-radius:4px;padding:6px;}")
+        rv.addWidget(self.lbl_dest)
         self.lbl_info = QLabel("")
         self.lbl_info.setWordWrap(True)
         self.lbl_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -236,6 +386,10 @@ class MainWindow(QMainWindow):
         info_scroll.setFrameShape(QFrame.NoFrame)
         info_scroll.setWidget(self.lbl_info)
         rv.addWidget(info_scroll, 2)
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(200)
+        self._preview_timer.timeout.connect(self.update_dest_preview)
         form_box = QGroupBox("修改（作用于选中的照片）")
         form = QFormLayout(form_box)
         self.ed_cat = QComboBox()
@@ -251,6 +405,9 @@ class MainWindow(QMainWindow):
         self.ed_proc.setEditable(True)
         self.ed_date = QLineEdit()
         self.ed_date.setPlaceholderText("YYYY-MM-DD，不知道就留空")
+        for cb in (self.ed_cat, self.ed_loc, self.ed_sub, self.ed_proc):
+            cb.currentTextChanged.connect(self._schedule_preview)
+        self.ed_date.textChanged.connect(self._schedule_preview)
         form.addRow("大类", self.ed_cat)
         form.addRow("位置", self.ed_loc)
         form.addRow("子部位", self.ed_sub)
@@ -272,7 +429,7 @@ class MainWindow(QMainWindow):
             h.addWidget(b)
         rv.addLayout(h)
         sp.addWidget(right)
-        sp.setSizes([900, 480])
+        sp.setSizes([1000, 460])
         return sp
 
     # ================================================================ 下方：归档
@@ -287,14 +444,17 @@ class MainWindow(QMainWindow):
         self.ed_tpl.editingFinished.connect(self.apply_template)
         h.addWidget(self.ed_tpl, 1)
         self.lbl_tpl = QLabel(TEMPLATE_HELP)
-        self.lbl_tpl.setStyleSheet("color:#666;")
         h.addWidget(self.lbl_tpl)
         v.addLayout(h)
         h = QHBoxLayout()
         self.chk_review = QCheckBox("“需确认”和“放复核区”的照片复制到 归档目录\\人工复核区")
         self.chk_review.setChecked(True)
+        self.chk_review.toggled.connect(self._review_toggled)
         h.addWidget(self.chk_review)
         h.addStretch(1)
+        self.lbl_archive_hint = QLabel("")
+        self.lbl_archive_hint.setStyleSheet("color:#c76b00;font-weight:bold;")
+        h.addWidget(self.lbl_archive_hint)
         self.btn_archive = QPushButton("确认归档")
         self.btn_archive.setMinimumHeight(34)
         self.btn_archive.setStyleSheet("font-weight:bold;")
@@ -321,7 +481,7 @@ class MainWindow(QMainWindow):
     def open_archive(self, path: Path, restore: bool = False):
         carry = []
         if self.org:
-            carry = [it for it in self.org.items if it.decision != DONE]
+            carry = [it for it in self.org.items if it.decision not in FINISHED]
             self.org.close()
         if not restore:
             self._maybe_create_tree(path)
@@ -332,6 +492,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "打不开归档目录", str(e))
             return
         self.org.template = self.ed_tpl.text().strip() or DEFAULT_TEMPLATE
+        self.org.review_unresolved = self.chk_review.isChecked()
         self.qs.setValue("archive_root", str(path))
         self.lbl_root.setText(str(path))
         self._show_tree_summary()
@@ -428,11 +589,21 @@ class MainWindow(QMainWindow):
             if st["dup_batch"]:
                 msg += f"，{st['dup_batch']} 张重复"
             if st["unreadable"]:
-                msg += f"，{st['unreadable']} 个文件打不开"
+                msg += f"，{st['unreadable']} 个文件损坏（已跳过）"
             if st["already"]:
                 msg += f"，{st['already']} 张之前已添加"
             self._log(msg)
             self.refresh_table()
+            problems = []
+            if st.get("bad_zip"):
+                problems.append("以下压缩包打不开，未导入：\n  " + "\n  ".join(st["bad_zip"]))
+            if st.get("unreadable_names"):
+                names = st["unreadable_names"]
+                problems.append(f"{len(names)} 个文件损坏或不是有效图片，已跳过，不会归档：\n  "
+                                + "\n  ".join(names[:10]) + ("\n  …" if len(names) > 10 else ""))
+            if problems:
+                QMessageBox.warning(self, "有文件无法读取", msg + "。\n\n" + "\n\n".join(problems)
+                                    + "\n\n可在 ④ 选择“跳过（重复/损坏）”查看。")
         self._start(lambda progress: self.org.add_sources(paths, progress), on_done=done)
 
     def clear_items(self):
@@ -460,13 +631,21 @@ class MainWindow(QMainWindow):
                              f"（本月已花 {e['month_spent']:.2f}/{e['month_limit']:.0f} 元）")
 
     def api_key(self):
+        if self.mock:
+            return None
         return get_api_key(self.settings.api.get("api_key_env", "DASHSCOPE_API_KEY"))
 
     def _refresh_key(self):
+        if self.mock:                     # 模拟模式不读凭据管理器（受限会话中读取会被拒绝）
+            self.lbl_key.setText("模拟模式：不需要 API 密钥")
+            return
         k = self.api_key()
         self.lbl_key.setText("密钥：" + (mask(k) if k else "未设置（工具菜单 → 设置 API 密钥）"))
 
     def set_key(self):
+        if self.mock:
+            QMessageBox.information(self, "模拟模式", "模拟模式不调用 API，不需要设置密钥。")
+            return
         k, ok = QInputDialog.getText(self, "设置 API 密钥",
                                      "粘贴阿里云百炼的 API 密钥（sk- 开头）：\n"
                                      "密钥保存在 Windows 凭据管理器，不会写进任何文件。",
@@ -519,47 +698,79 @@ class MainWindow(QMainWindow):
 
     # ================================================================ 表格
     def refresh_table(self, *_):
+        keep = set(self.selected()) if self._rows else set()
+        self.table.blockSignals(True)
         self.table.setRowCount(0)
         self._rows = []
         if not self.org:
+            self.table.blockSignals(False)
             self._set_enabled()
             return
         want = FILTERS[self.cmb_filter.currentIndex()][1]
         self.table.setUpdatesEnabled(False)
+        black = QBrush(QColor("#1a1a1a"))
         for i, it in enumerate(self.org.items):
-            if want and it.decision != want:
+            if not filter_match(it, want):
                 continue
             r = self.table.rowCount()
             self.table.insertRow(r)
             self._rows.append(i)
-            state = ("待识别" if it.status == "new" else "识别失败" if it.status == "failed"
-                     else DECISION_TEXT.get(it.decision, it.decision))
-            vals = [state, it.name, it.category or "",
-                    it.location or "", it.sub_part or "", it.process or "", it.date or "",
-                    it.archived_to and Path(it.archived_to).name or it.new_name or "",
-                    it.archived_to and str(Path(it.archived_to).parent) or it.target_dir or "",
-                    "；".join(it.notes)]
-            color = QBrush(QColor("#eeeeee" if it.status == "new"
-                                  else COLORS.get(it.decision, "#ffffff")))
+            dest_name = it.archived_to and Path(it.archived_to).name or it.new_name or ""
+            dest_dir = it.archived_to and str(Path(it.archived_to).parent) or it.target_dir or ""
+            full_note = "；".join(it.notes)
+            short = it.notes[0] if it.notes else ""
+            if len(short) > 24 or len(it.notes) > 1:
+                short = short[:24] + "…"
+            vals = [state_text(it), it.name, it.category or "", it.location or "",
+                    it.sub_part or "", it.process or "", it.date or "", dest_name, dest_dir, short]
+            tips = {1: it.origin, 7: dest_name, 8: dest_dir, NOTE_COL: full_note}
+            key = "new" if it.status == "new" else it.decision
             for c, v in enumerate(vals):
                 cell = QTableWidgetItem(v)
+                cell.setToolTip(tips.get(c) or v)
                 if c == 0:
-                    cell.setBackground(color)
+                    cell.setBackground(QBrush(QColor(COLORS.get(key, "#ffffff"))))
+                    cell.setForeground(black)       # 浅色底配深色字，深色主题下也看得清
                 self.table.setItem(r, c, cell)
         self.table.setUpdatesEnabled(True)
-        if self.table.rowCount() and not getattr(self, "_sized", False):
-            self.table.resizeColumnsToContents()
-            for c in (7, 8):
-                self.table.setColumnWidth(c, min(self.table.columnWidth(c), 260))
-            self._sized = True
+        self._autosize()
+        if keep:
+            sm = self.table.selectionModel()
+            for r, i in enumerate(self._rows):
+                if i in keep:
+                    sm.select(self.table.model().index(r, 0),
+                              QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        self.table.blockSignals(False)
         c = self.org.counts()
+        skip_detail = []
+        if c["dup"]:
+            skip_detail.append(f"重复 {c['dup']}")
+        if c["unreadable"]:
+            skip_detail.append(f"损坏 {c['unreadable']}")
         self.lbl_counts.setText(
             f"共 {c['total']} 张：可归档 {c[READY]}，需确认 {c[CONFIRM]}，放复核区 {c[REVIEW]}，"
-            f"跳过 {c[SKIP]}，已归档 {c[DONE]}" +
-            (f"；待识别 {c['unrecognized']}（点 ③ 开始识别）" if c["unrecognized"] else ""))
+            f"跳过 {c[SKIP]}" + (f"（{'，'.join(skip_detail)}）" if skip_detail else "") +
+            f"；已正式归档 {c[DONE]}，已送人工复核 {c[SENT]}" +
+            (f"；待识别 {c['unrecognized']}" if c["unrecognized"] else ""))
         self.lbl_items.setText(f"列表中 {c['total']} 张")
+        self._counts = c
         self._refresh_est()
         self._set_enabled()
+        self.show_detail()
+
+    def _autosize(self):
+        """照片数量或识别结果变化时，按内容调整关键列宽（有上下限）；说明列固定宽度。"""
+        if not self.org or not self._rows:
+            return
+        sig = (len(self.org.items), self.org.recognized_count(),
+               sum(1 for it in self.org.items if it.decision in FINISHED))
+        if sig == self._size_sig:
+            return
+        self._size_sig = sig
+        for c, (lo, hi) in COL_W.items():
+            self.table.resizeColumnToContents(c)
+            self.table.setColumnWidth(c, max(lo, min(hi, self.table.columnWidth(c))))
+        self.table.setColumnWidth(NOTE_COL, NOTE_W)
 
     def selected(self) -> list[int]:
         rows = sorted({i.row() for i in self.table.selectedIndexes()})
@@ -568,6 +779,10 @@ class MainWindow(QMainWindow):
     def show_detail(self):
         sel = self.selected()
         if not sel or not self.org:
+            self.lbl_dest.setText("在左侧选择照片，这里显示完整的拟归档路径和新文件名。")
+            self.lbl_info.setText("")
+            self.lbl_img.setPixmap(QPixmap())
+            self.lbl_img.setText("选择左侧照片查看")
             return
         it = self.org.items[sel[0]]
         pm = load_preview(it.src)
@@ -575,25 +790,26 @@ class MainWindow(QMainWindow):
             self.lbl_img.setPixmap(pm.scaled(self.lbl_img.size(), Qt.KeepAspectRatio,
                                              Qt.SmoothTransformation))
         else:
-            self.lbl_img.setText("无法预览")
+            self.lbl_img.setPixmap(QPixmap())
+            self.lbl_img.setText("无法预览（文件损坏或不是图片）")
         ai = it.ai or {}
         req = (self.org.tree.requirement_for(it.category, it.sub_part, it.process)
                if it.category and it.process else None)
-        info = [f"<b>{it.name}</b>　{'（共选中 %d 张）' % len(sel) if len(sel) > 1 else ''}",
-                f"来源：{it.src}"]
+        info = [f"<b>{_esc(it.name)}</b>　"
+                f"{'（共选中 %d 张，显示第 1 张）' % len(sel) if len(sel) > 1 else ''}",
+                f"来源：{_esc(it.origin)}"]
         if ai:
-            info += [f"水印：{ai.get('watermark_text') or '无'}",
-                     f"画面：{ai.get('scene') or ''}　{('[' + ai['shot'] + ']') if ai.get('shot') else ''}",
-                     f"依据：{ai.get('reason') or ''}"]
+            info += [f"水印：{_esc(ai.get('watermark_text') or '无')}",
+                     f"画面：{_esc(ai.get('scene') or '')}　"
+                     f"{('[' + _esc(ai['shot']) + ']') if ai.get('shot') else ''}",
+                     f"依据：{_esc(ai.get('reason') or '')}"]
         if req:
-            info.append(f"<span style='color:#0a5'>业主要求：{req}</span>")
+            info.append(f"<span style='color:#1a8f50'>业主要求：{_esc(req)}</span>")
         if it.notes:
-            info.append(f"<span style='color:#b00'>{'；'.join(it.notes)}</span>")
-        if it.target_dir and it.decision != DONE:
-            info.append(f"将归档到：{it.target_dir}\\{it.new_name or ''}")
-        if it.archived_to:
-            info.append(f"已归档到：{it.archived_to}")
+            info.append("<b>说明：</b><br>" + "<br>".join(
+                f"<span style='color:#b00020'>· {_esc(n)}</span>" for n in it.notes))
         self.lbl_info.setText("<br>".join(info))
+        self.lbl_dest.setText(self._dest_html(it))
         self._loading_detail = True
         self.ed_cat.setCurrentText(it.category or "")
         self._cat_changed()
@@ -603,6 +819,69 @@ class MainWindow(QMainWindow):
         self.ed_proc.setCurrentText(it.process or "")
         self.ed_date.setText(it.date or "")
         self._loading_detail = False
+        self._preview_timer.stop()
+
+    def _dest_html(self, it, preview=None) -> str:
+        """拟归档去向（完整路径）。preview 为修改字段后、尚未应用时的预览结果。"""
+        root = self.org.root
+        p = preview or it
+        head = f"<b>状态：</b>{_esc(state_text(p))}"
+        if it.archived_to:
+            kind = "已送人工复核到" if it.decision == SENT else "已正式归档到"
+            return f"{head}<br><b>{kind}：</b>{_esc(str(root / it.archived_to))}"
+        if p.status in ("unreadable", "dup_batch", "dup_archive") or p.decision == SKIP:
+            return f"{head}<br>本次不归档。"
+        if p.status == "new":
+            return f"{head}<br>尚未识别，识别后显示拟归档路径。"
+        lines = [head]
+        if preview is not None:
+            lines[0] = "<span style='color:#b35c00'><b>修改后预览（点“应用修改”生效）</b></span><br>" + head
+        if p.decision == READY and p.target_dir and p.new_name:
+            lines += [f"<b>拟归档到：</b>{_esc(str(root / p.target_dir / p.new_name))}",
+                      f"<b>新文件名：</b>{_esc(p.new_name)}"]
+            if p.new_dirs:
+                lines.append("将新建文件夹：" + _esc("、".join(p.new_dirs)))
+        else:
+            if p.target_dir and p.new_name:
+                lines.append(f"确认后将归档到：{_esc(str(root / p.target_dir / p.new_name))}")
+            if self.org.review_unresolved:
+                lines.append(f"<b>本次将送人工复核区：</b>"
+                             f"{_esc(str(root / self.org.review_dest() / it.name))}（保留原文件名）")
+            else:
+                lines.append("本次不归档，留在列表中。")
+        return "<br>".join(lines)
+
+    def _schedule_preview(self, *_):
+        if not self._loading_detail and self.org and self.selected():
+            self._preview_timer.start()
+
+    def update_dest_preview(self):
+        sel = self.selected()
+        if not sel or not self.org:
+            return
+        it = self.org.items[sel[0]]
+        if it.decision in FINISHED or it.status in ("unreadable", "dup_archive"):
+            return
+        d = self.ed_date.text().strip()
+        fields = {"category": self.ed_cat.currentText().strip(),
+                  "location": self.ed_loc.currentText().strip(),
+                  "sub_part": self.ed_sub.currentText().strip(),
+                  "process": self.ed_proc.currentText().strip()}
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", d) or not d:
+            fields["date"] = d
+        same = all((getattr(it, k) or "") == v for k, v in fields.items())
+        self.lbl_dest.setText(self._dest_html(it) if same
+                              else self._dest_html(it, self.org.preview(sel[0], **fields)))
+
+    def open_viewer(self):
+        sel = self.selected()
+        if not sel or not self.org:
+            return
+        it = self.org.items[sel[0]]
+        if not Path(it.src).exists():
+            return
+        self._viewer = ImageViewer(it.src, f"{it.name} — {it.origin}", self)
+        self._viewer.show()
 
     def _cat_changed(self, *_):
         if not self.org:
@@ -681,31 +960,39 @@ class MainWindow(QMainWindow):
             self.refresh_table()
 
     # ================================================================ 归档
+    def _review_toggled(self, on: bool):
+        if self.org:
+            self.org.review_unresolved = on
+            self.refresh_table()
+
     def do_archive(self):
         if not self.org:
             return
         self.apply_template()
         self.org.review_unresolved = self.chk_review.isChecked()
         c = self.org.counts()
-        n_rev = (c[CONFIRM] + c[REVIEW]) if self.org.review_unresolved else 0
-        if c[READY] + n_rev == 0:
-            QMessageBox.information(self, "提示", "没有可以归档的照片。")
+        if c["to_formal"] + c["to_review"] == 0:
+            QMessageBox.information(self, "提示", self._archive_hint(c) or "没有需要归档的照片。")
             return
         new_dirs = sorted({d for it in self.org.items if it.decision == READY
                            for d in it.new_dirs})
-        msg = f"将复制 {c[READY]} 张照片到归档目录（改名，原照片不动）。"
-        if n_rev:
-            msg += f"\n另有 {n_rev} 张需确认或无法识别的照片复制到“人工复核区”。"
+        msg = f"将正式归档 {c['to_formal']} 张照片到归档目录（改名，原照片不动）。"
+        if c["to_review"]:
+            msg += f"\n另有 {c['to_review']} 张需确认或无法确定位置的照片送“人工复核区”（不改名）。"
         if new_dirs:
             msg += f"\n\n会新建 {len(new_dirs)} 个文件夹，例如：\n  " + "\n  ".join(new_dirs[:5])
         if c[CONFIRM] and not self.org.review_unresolved:
             msg += f"\n\n{c[CONFIRM]} 张“需确认”的照片这次不归档，留在列表中。"
+        if c["unrecognized"]:
+            msg += f"\n\n{c['unrecognized']} 张待识别的照片这次不归档，留在列表中。"
+        if self.mock:
+            msg += "\n\n（模拟模式：费用 ¥0，但会真的复制写入所选归档目录。）"
         if QMessageBox.question(self, "确认归档", msg + "\n\n是否开始？") != QMessageBox.Yes:
             return
 
         def done(r):
             self.refresh_table()
-            text = f"归档完成：{r['archived']} 张已归档，{r['review']} 张放入人工复核区。"
+            text = f"归档完成：正式归档 {r['archived']} 张，送人工复核 {r['review']} 张。"
             if r.get("ledger"):
                 text += f"\n影像台账：{r['ledger']}"
             if r["errors"]:
@@ -724,15 +1011,18 @@ class MainWindow(QMainWindow):
             return
         if QMessageBox.question(
                 self, "撤销上一批归档",
-                f"撤销 {b['ts'].replace('T', ' ')} 归档的 {b['files']} 张照片？\n"
+                f"撤销 {b['ts'].replace('T', ' ')} 的这批归档（正式归档 {b['formal']} 张，"
+                f"送人工复核 {b['review']} 张）？\n"
                 "只删除本软件复制进去且内容未改动过的文件，以及本批新建的空文件夹；"
-                "原始照片不受影响。") != QMessageBox.Yes:
+                "台账中的对应记录同时删除；原始照片不受影响。") != QMessageBox.Yes:
             return
         self._start(lambda progress: self.org.undo_last(), on_done=lambda r: (
             self.refresh_table(), self._show_tree_summary(),
+            self._log(f"已撤销：删除 {r['removed']} 个文件"),
             QMessageBox.information(self, "已撤销", f"已删除 {r['removed']} 个文件"
                                     + (f"，{r['kept']} 个文件已被改动或移走，未删除" if r["kept"] else "")
-                                    + "。相关照片已回到列表中。")))
+                                    + f"；台账已移除 {r['ledger_rows_removed']} 条记录。"
+                                    "相关照片已回到列表中。")))
 
     def open_ledger(self):
         if not self.org:
@@ -773,10 +1063,31 @@ class MainWindow(QMainWindow):
         self.btn_start.setEnabled(items and not busy)
         self.btn_stop.setEnabled(busy)
         for b in (self.btn_apply, self.btn_confirm, self.btn_skip, self.btn_unskip,
-                  self.btn_archive):
+                  self.btn_view):
             b.setEnabled(items and not busy)
+        # “确认归档”只在本次确实有照片要写入正式目录或人工复核区时可用
+        if busy:                          # 后台任务进行中，不读取列表（避免与后台线程同时访问）
+            self.btn_archive.setEnabled(False)
+            return
+        c = self.org.counts() if has else None
+        can = bool(c and c["to_formal"] + c["to_review"] > 0)
+        self.btn_archive.setEnabled(can)
+        self.lbl_archive_hint.setText(self._archive_hint(c) if has else "")
         for b in (self.btn_undo, self.btn_open_root, self.btn_ledger):
             b.setEnabled(has and not busy)
+
+    def _archive_hint(self, c) -> str:
+        if not c or not c["total"]:
+            return ""
+        wait = f"还有 {c['unrecognized']} 张待识别" if c["unrecognized"] else ""
+        if c["to_formal"] + c["to_review"] == 0:
+            if wait:
+                return wait + "，请先点 ③ 开始识别"
+            if c[CONFIRM] and not self.chk_review.isChecked():
+                return f"{c[CONFIRM]} 张需确认：核对后点“确认无误”"
+            return "没有需要归档的照片"
+        t = f"本次：正式归档 {c['to_formal']} 张，送人工复核 {c['to_review']} 张"
+        return t + (f"（{wait}，不会归档）" if wait else "")
 
     # ---- 后台任务（回调用本窗口的方法，保证在界面线程执行）----
     def _start(self, fn, on_done=None):
@@ -831,8 +1142,15 @@ class MainWindow(QMainWindow):
         super().closeEvent(ev)
 
 
+def _esc(t) -> str:
+    return (str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+
+
 def main(argv=None):
     argv = sys.argv if argv is None else argv
+    if "--acceptance" in argv:           # 打包后验收（开发用）：photo_sorter/acceptance.py
+        from .acceptance import main as acceptance_main
+        return acceptance_main(argv)
     mock = "--mock" in argv or os.environ.get("PHOTO_SORTER_MOCK") == "1"
     app = QApplication(argv)
     app.setApplicationName("施工影像整理归档")

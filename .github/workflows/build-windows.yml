@@ -33,11 +33,38 @@ jobs:
       - name: 打包
         run: pyinstaller --noconfirm packaging/photo_organizer.spec
 
+      - name: 用打包好的 EXE 验收（模拟模式，真实窗口）
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path dist/PhotoOrganizer/PhotoOrganizer.exe).Path
+          $out = Join-Path $PWD "acceptance_out"
+          $p = Start-Process -FilePath $exe -ArgumentList "--acceptance", "`"$out`"" -Wait -PassThru
+          if (-not (Test-Path "$out/report.json")) {
+            Write-Host "Windows 窗口平台未生成报告，改用 offscreen 再试一次"
+            $env:QT_QPA_PLATFORM = "offscreen"
+            $p = Start-Process -FilePath $exe -ArgumentList "--acceptance", "`"$out`"" -Wait -PassThru
+          }
+          Get-Content "$out/验收报告.md" -Encoding utf8
+          # 验收数据只写在 acceptance_out；保险起见确认程序目录里没有多出 data 文件夹
+          if (Test-Path dist/PhotoOrganizer/data) { Remove-Item -Recurse -Force dist/PhotoOrganizer/data }
+          exit $p.ExitCode
+
+      - name: 上传验收结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-report
+          path: |
+            acceptance_out/验收报告.md
+            acceptance_out/report.json
+            acceptance_out/截图/
+            acceptance_out/*.xlsx
+
       - name: 整理发布文件
         shell: pwsh
         run: |
           $ver = python -c "import photo_sorter; print(photo_sorter.__version__)"
-          $name = "施工影像识别测试-v$ver"
+          $name = "施工影像整理归档-v$ver"
           Copy-Item packaging/extra/* dist/PhotoOrganizer/
           Rename-Item dist/PhotoOrganizer $name
           # 下载文件名用英文（GitHub 会删掉文件名中的中文），解压出的文件夹仍是中文名
@@ -68,9 +95,10 @@ jobs:
         with:
           tag_name: v${{ env.VER }}
           target_commitish: ${{ github.sha }}
-          name: 施工影像识别测试 v${{ env.VER }}
+          name: 施工影像整理归档 v${{ env.VER }}
           make_latest: true
           files: ${{ env.ZIP }}
           body: |
             下载下方的 zip 文件 → 解压 → 双击 PhotoOrganizer.exe。
-            第一次使用可以先双击“模拟模式.bat”熟悉操作（不调用 API、不花钱）。
+            第一次使用可以先双击“模拟模式.bat”熟悉操作（不调用 API、不花钱；但“确认归档”会真的复制文件，请用测试目录）。
+            本版本已在 GitHub 的 Windows 机器上用打包后的 EXE 自动验收，报告见本次构建的 acceptance-report。

@@ -15,7 +15,8 @@ import threading
 import time
 import uuid
 import zipfile
-from dataclasses import asdict, dataclass, field
+import zlib
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -39,9 +40,14 @@ TEMPLATE_HELP = ("可用：{大类} {位置} {子部位} {部位}(=位置+子部
 LEDGER_DIR = "_整理记录"
 
 # 决策状态
-READY, CONFIRM, REVIEW, SKIP, DONE = "ready", "confirm", "review", "skip", "done"
+READY, CONFIRM, REVIEW, SKIP = "ready", "confirm", "review", "skip"
+DONE, SENT = "done", "sent"              # 已正式归档 / 已送人工复核（都已复制，本批不再处理）
+FINISHED = (DONE, SENT)
 DECISION_TEXT = {READY: "可归档", CONFIRM: "需确认", REVIEW: "放复核区", SKIP: "跳过",
-                 DONE: "已归档"}
+                 DONE: "已正式归档", SENT: "已送人工复核"}
+# 台账“归档状态”列的写法（旧版本写的是 已归档 / 复核区）
+LOG_FORMAL, LOG_REVIEW = "已正式归档", "已送人工复核"
+LEGACY_LOG_TEXT = {"已归档": LOG_FORMAL, "复核区": LOG_REVIEW}
 
 ORG_SCHEMA = """
 CREATE TABLE IF NOT EXISTS archive_index (
@@ -52,7 +58,8 @@ CREATE TABLE IF NOT EXISTS archive_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT, ts TEXT, root TEXT,
     src_path TEXT, src_name TEXT, sha256 TEXT, dest_rel TEXT, size INTEGER,
     category TEXT, location TEXT, sub_part TEXT, process TEXT, shoot_date TEXT,
-    photographer TEXT, decision TEXT, note TEXT, undone INTEGER DEFAULT 0);
+    photographer TEXT, decision TEXT, note TEXT, undone INTEGER DEFAULT 0,
+    origin_kind TEXT, origin_container TEXT, origin_rel TEXT);
 CREATE TABLE IF NOT EXISTS archive_batches (
     batch_id TEXT PRIMARY KEY, ts TEXT, root TEXT, created_dirs TEXT, undone INTEGER DEFAULT 0);
 """
@@ -68,6 +75,18 @@ def quick_hash(path: Path, size: int | None = None) -> str:
             f.seek(-65536, os.SEEK_END)
             h.update(f.read(65536))
     return h.hexdigest()
+
+
+def origin_text(kind: str | None, container: str | None, rel: str | None,
+                fallback: str = "") -> str:
+    """台账/界面显示的照片来源：样例照片.zip → 某班组/施工照片_01.jpg；文件夹 → 相对路径。"""
+    if kind == "zip" and container:
+        return f"{Path(container).name} → {rel}"
+    if kind == "folder" and container:
+        return f"{container} → {rel}"
+    if kind == "file" and container:
+        return str(Path(container) / (rel or ""))
+    return fallback
 
 
 @dataclass
@@ -97,13 +116,22 @@ class Item:
     new_dirs: list[str] = field(default_factory=list)
     user_edited: bool = False
     archived_to: str | None = None
-    spec_key: str | None = None    # 识别时使用的提示词标识（含目录树词表），变了就要重新识别
+    spec_key: str | None = None    # 识别时使用的提示词标识（含目录树词表）
+    vocab_key: str | None = None   # 识别时的大类结构；大类结构变了（如换归档目录）才需要重新识别
+    # 真实来源（ZIP 记录压缩包路径 + 包内相对路径；文件夹记录导入根目录 + 相对路径）
+    origin_kind: str | None = None        # zip / folder / file
+    origin_container: str | None = None
+    origin_rel: str | None = None
 
     # 供识别模块使用的字段名
     def as_photo(self) -> dict:
         return {"sha256": self.sha256, "abs_path": self.src, "exif_time": self.exif_time,
                 "device": self.device, "width": self.width, "height": self.height,
                 "rel_path": self.name, "label_category": None}
+
+    @property
+    def origin(self) -> str:
+        return origin_text(self.origin_kind, self.origin_container, self.origin_rel, self.src)
 
     @property
     def date_text(self) -> str:
@@ -121,9 +149,14 @@ class Organizer:
         self.model_key = model_key
         self.store = Store(self.settings.work_dir / "v01.db")
         self.store.conn.executescript(ORG_SCHEMA)
+        cols = {r[1] for r in self.store.conn.execute("PRAGMA table_info(archive_log)")}
+        for c in ("origin_kind", "origin_container", "origin_rel"):   # 旧版数据库补列
+            if c not in cols:
+                self.store.conn.execute(f"ALTER TABLE archive_log ADD COLUMN {c} TEXT")
         self.store.conn.commit()
         self.tree = ArchiveTree.scan(self.root)
         self.spec = archive_spec(self.tree)
+        self.vocab_key = self._vocab_key()
         self.items: list[Item] = []
         self.template = DEFAULT_TEMPLATE
         self.review_unresolved = True
@@ -132,9 +165,15 @@ class Organizer:
     def close(self):
         self.store.close()
 
+    def _vocab_key(self) -> str:
+        """大类结构标识。归档时新建工序/位置文件夹不改变它，换成别的归档目录或空目录才会变。"""
+        cats = [c for c in self.tree.top.children]
+        return hashlib.sha1(json.dumps(cats, ensure_ascii=False).encode()).hexdigest()[:8]
+
     def reload_tree(self):
         self.tree = ArchiveTree.scan(self.root)
         self.spec = archive_spec(self.tree)
+        self.vocab_key = self._vocab_key()
         self.refresh_stale()
 
     def adopt(self, items: list[Item]) -> int:
@@ -142,7 +181,7 @@ class Organizer:
         have = {it.sha256 for it in self.items}
         n = 0
         for it in items:
-            if it.status == "dup_archive" or it.archived_to or it.sha256 in have:
+            if it.status == "dup_archive" or it.archived_to or (it.sha256 and it.sha256 in have):
                 continue
             it.target_dir = it.new_name = None
             it.new_dirs = []
@@ -157,7 +196,11 @@ class Organizer:
         若新词表下已有缓存结果则直接沿用（不花钱）。"""
         n = 0
         for it in self.items:
-            if it.status == "recognized" and it.spec_key != self.spec.key and not it.user_edited:
+            if it.status != "recognized" or it.user_edited or it.decision in FINISHED:
+                continue
+            stale = (it.vocab_key != self.vocab_key if it.vocab_key
+                     else it.spec_key != self.spec.key)      # 旧版本记录只有 spec_key
+            if stale:
                 it.status, it.ai = "new", None
                 it.category = it.location = it.sub_part = it.process = None
                 n += 1
@@ -211,50 +254,77 @@ class Organizer:
     # ------------------------------------------------------------------ 添加待整理照片
     def add_sources(self, paths: list[Path], progress=print) -> dict:
         """添加文件、文件夹（含子文件夹）或 ZIP 压缩包。原文件只读。"""
-        files: list[tuple[Path, str]] = []
+        # (文件, source_root, 来源类型, 来源容器, 相对路径)
+        files: list[tuple[Path, str, str, str, str]] = []
+        stats = {"added": 0, "dup_batch": 0, "dup_archive": 0, "unreadable": 0, "already": 0,
+                 "unreadable_names": [], "bad_zip": []}
         for p in map(Path, paths):
             if p.is_dir():
-                files += [(f, str(p)) for f in sorted(p.rglob("*"))
+                files += [(f, str(p), "folder", str(p), f.relative_to(p).as_posix())
+                          for f in sorted(p.rglob("*"))
                           if f.is_file() and f.suffix.lower() in IMAGE_EXTS]
             elif p.suffix.lower() == ".zip":
-                d = self._extract_zip(p)
-                files += [(f, str(p)) for f in sorted(d.rglob("*"))
+                try:
+                    d = self._extract_zip(p)
+                except Exception as e:
+                    log.warning("压缩包无法打开 %s: %s", p, e)
+                    stats["bad_zip"].append(f"{p.name}（{e}）")
+                    continue
+                zp = str(p.resolve())
+                for name in self.zip_bad_members(p):
+                    src = f"{zp}::{name}"
+                    if src in {it.src for it in self.items}:
+                        continue
+                    self.items.append(Item(
+                        src=src, name=Path(name).name, sha256="", size=0, qhash="",
+                        source_root=str(p), status="unreadable", decision=SKIP,
+                        notes=["压缩包内此文件损坏，无法解压，已跳过，不会归档"],
+                        origin_kind="zip", origin_container=zp, origin_rel=name))
+                    stats["unreadable"] += 1
+                    stats["unreadable_names"].append(name)
+                files += [(f, str(p), "zip", zp, f.relative_to(d).as_posix())
+                          for f in sorted(d.rglob("*"))
                           if f.is_file() and f.suffix.lower() in IMAGE_EXTS]
             elif p.is_file() and p.suffix.lower() in IMAGE_EXTS:
-                files.append((p, str(p.parent)))
+                files.append((p, str(p.parent), "file", str(p.parent), p.name))
         known_src = {it.src for it in self.items}
-        by_sha = {it.sha256: it for it in self.items}
-        stats = {"added": 0, "dup_batch": 0, "dup_archive": 0, "unreadable": 0, "already": 0}
-        for i, (f, root) in enumerate(files, 1):
+        by_sha = {it.sha256: it for it in self.items if it.sha256}
+        for i, (f, root, kind, container, rel) in enumerate(files, 1):
             if str(f) in known_src:
                 stats["already"] += 1
                 continue
+            origin = {"origin_kind": kind, "origin_container": container, "origin_rel": rel}
             try:
                 size = f.stat().st_size
                 sha = sha256_file(f)
                 qh = quick_hash(f, size)
                 it = Item(src=str(f), name=f.name, sha256=sha, size=size, qhash=qh,
-                          source_root=root)
+                          source_root=root, **origin)
+                with Image.open(f) as im:
+                    im.verify()                 # 检查文件是否完整
                 with Image.open(f) as im:
                     ex = read_exif(im)
+                    im.load()                   # 真正解码一次，截断/损坏的图片在这里报错
                 it.exif_time, it.device, it.width, it.height = (ex.shoot_time, ex.device,
                                                                 ex.width, ex.height)
             except Exception as e:  # 损坏或不支持的文件
                 it = Item(src=str(f), name=f.name, sha256="", size=0, qhash="",
                           source_root=root, status="unreadable", decision=SKIP,
-                          notes=[f"无法读取：{type(e).__name__}"])
+                          notes=[f"文件损坏或不是有效图片，已跳过，不会归档（{type(e).__name__}）"],
+                          **origin)
                 stats["unreadable"] += 1
+                stats["unreadable_names"].append(rel)
                 self.items.append(it)
                 continue
             if sha in by_sha:
                 it.status, it.dup_of, it.decision = "dup_batch", by_sha[sha].src, SKIP
-                it.notes = [f"与本批 {Path(by_sha[sha].src).name} 完全相同"]
+                it.notes = [f"批内重复：与本批 {by_sha[sha].origin_rel or by_sha[sha].name} 完全相同，已跳过"]
                 stats["dup_batch"] += 1
             else:
                 hit = self._archived_match(size, qh) or self._logged_match(sha)
                 if hit:
                     it.status, it.dup_of, it.decision = "dup_archive", hit, SKIP
-                    it.notes = [f"归档目录中已有：{hit}"]
+                    it.notes = [f"库存重复：归档目录中已有 {hit}，已跳过"]
                     stats["dup_archive"] += 1
                 else:
                     by_sha[sha] = it
@@ -273,26 +343,71 @@ class Organizer:
             (str(self.root), sha)).fetchone()
         return r[0] if r else None
 
+    def _zip_dest(self, z: Path) -> Path:
+        return self.settings.work_dir / "unzipped" / hashlib.sha1(
+            str(Path(z).resolve()).encode("utf-8")).hexdigest()[:12]
+
+    def _write_zip_manifest(self, z: Path, dest: Path, bad: list[str] | None = None):
+        """记下解压目录对应的原压缩包，旧台账记录也能据此还原真实来源。"""
+        m = dest.with_name(dest.name + ".source.json")
+        if bad is not None or not m.exists():
+            try:
+                m.write_text(json.dumps({"zip": str(Path(z).resolve()), "bad": bad or []},
+                                        ensure_ascii=False), encoding="utf-8")
+            except OSError:
+                pass
+
     def _extract_zip(self, z: Path) -> Path:
-        dest = self.settings.work_dir / "unzipped" / hashlib.sha1(
-            str(z.resolve()).encode("utf-8")).hexdigest()[:12]
+        dest = self._zip_dest(z)
         if not dest.exists():
-            dest.mkdir(parents=True)
-            with zipfile.ZipFile(z) as zf:
-                for info in zf.infolist():
-                    name = info.filename
-                    if not (info.flag_bits & 0x800):      # 非 UTF-8 文件名（Windows 压缩包常见）
-                        try:
-                            name = name.encode("cp437").decode("gbk")
-                        except (UnicodeEncodeError, UnicodeDecodeError):
-                            pass
-                    target = (dest / name).resolve()
-                    if not str(target).startswith(str(dest.resolve())) or info.is_dir():
-                        continue                         # 防止路径穿越
-                    target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(dest.name + ".tmp")
+            shutil.rmtree(tmp, ignore_errors=True)     # 上次解压到一半的残留
+            tmp.mkdir(parents=True)
+            try:
+                bad = self._unzip_into(z, tmp)
+            except zipfile.BadZipFile:
+                shutil.rmtree(tmp, ignore_errors=True)
+                raise ValueError("压缩包损坏或不是 ZIP 格式") from None
+            except Exception:
+                shutil.rmtree(tmp, ignore_errors=True)
+                raise
+            os.replace(tmp, dest)
+            self._write_zip_manifest(z, dest, bad)
+        self._write_zip_manifest(z, dest)
+        return dest
+
+    def zip_bad_members(self, z: Path) -> list[str]:
+        m = self._zip_dest(z).with_name(self._zip_dest(z).name + ".source.json")
+        try:
+            return json.loads(m.read_text(encoding="utf-8")).get("bad", [])
+        except (OSError, ValueError):
+            return []
+
+    @staticmethod
+    def _unzip_into(z: Path, dest: Path) -> list[str]:
+        """解压到 dest；单个文件损坏时跳过该文件并返回其包内路径。"""
+        bad: list[str] = []
+        root = str(dest.resolve())
+        with zipfile.ZipFile(z) as zf:
+            for info in zf.infolist():
+                name = info.filename
+                if not (info.flag_bits & 0x800):      # 非 UTF-8 文件名（Windows 压缩包常见）
+                    try:
+                        name = name.encode("cp437").decode("gbk")
+                    except (UnicodeEncodeError, UnicodeDecodeError):
+                        pass
+                target = (dest / name).resolve()
+                if not str(target).startswith(root) or info.is_dir():
+                    continue                         # 防止路径穿越
+                target.parent.mkdir(parents=True, exist_ok=True)
+                try:
                     with zf.open(info) as src, open(target, "wb") as out:
                         shutil.copyfileobj(src, out)
-        return dest
+                except (zipfile.BadZipFile, OSError, EOFError, zlib.error) as e:
+                    log.warning("压缩包内文件损坏 %s: %s", name, e)
+                    target.unlink(missing_ok=True)
+                    bad.append(name.replace("\\", "/"))
+        return bad
 
     def clear(self):
         self.items = []
@@ -352,6 +467,7 @@ class Organizer:
                 it.ai = json.loads(r["result_json"])
                 it.status = "recognized"
                 it.spec_key = self.spec.key
+                it.vocab_key = self.vocab_key
                 if not it.user_edited:
                     it.category = it.ai.get("category")
                     it.location = it.ai.get("location")
@@ -384,50 +500,74 @@ class Organizer:
     def plan(self):
         """根据识别结果/人工修改，计算每张照片的目标文件夹、决策与新文件名。"""
         for it in self.items:
-            if it.status in ("dup_archive", "dup_batch", "unreadable") or it.decision == DONE:
-                continue
-            if it.status == "new":
-                it.decision, it.target_dir, it.notes = REVIEW, None, ["尚未识别"]
-                continue
-            if it.status == "failed" and not it.user_edited:
-                it.decision, it.target_dir = REVIEW, None
-                continue
-            notes: list[str] = []
-            ai = it.ai or {}
-            res = self.tree.resolve(it.category, it.location, it.sub_part, it.process)
-            it.target_dir, it.new_dirs = res.rel_dir, res.new_dirs
-            if res.location:
-                it.location = res.location        # 统一成归档目录里的标准写法
-            notes += res.notes
-            if res.rel_dir is None:
-                decision = REVIEW
-            elif res.status == "new_folder":
-                # 只是在已有位置下新建一个“词表里已有的工序”文件夹 → 常规情况，直接可归档；
-                # 新位置、新大类或词表外的工序 → 需人工确认
-                vocab = {_pk(x) for x in self.tree.processes(it.category, it.sub_part)
-                         + self.tree.processes(it.category, it.sub_part, it.location)}
-                only_proc = (res.new_dirs == [res.rel_dir] and _pk(it.process) in vocab)
-                decision = READY if only_proc else CONFIRM
-            elif res.status == "ok":
-                decision = READY
-            else:
-                decision = CONFIRM
-            if not it.user_edited:
-                if ai and not ai.get("is_construction", True):
-                    decision, notes = REVIEW, notes + ["AI 判断不是施工照片"]
-                ai = ai or {}
-                if ai.get("conflict"):
-                    notes.append("水印与画面不一致")
-                    decision = CONFIRM if decision == READY else decision
-                if ai.get("need_review"):
-                    notes.append("AI 拿不准：" + (ai.get("review_reason") or ""))
-                    decision = CONFIRM if decision == READY else decision
-            elif res.rel_dir is not None:
-                decision = READY      # 人工确认/修改过的，直接可归档
-            if not it.date:
-                notes.append("拍摄日期不详")
-            it.decision, it.notes = decision, notes
+            self._plan_item(it)
         self._assign_names()
+
+    def _plan_item(self, it: Item):
+        if it.status in ("dup_archive", "dup_batch", "unreadable") or it.decision in FINISHED:
+            return
+        if it.status == "new":
+            it.decision, it.target_dir, it.notes = REVIEW, None, ["尚未识别"]
+            return
+        if it.status == "failed" and not it.user_edited:
+            it.decision, it.target_dir = REVIEW, None
+            return
+        notes: list[str] = []
+        ai = it.ai or {}
+        res = self.tree.resolve(it.category, it.location, it.sub_part, it.process)
+        it.target_dir, it.new_dirs = res.rel_dir, res.new_dirs
+        if res.location:
+            it.location = res.location        # 统一成归档目录里的标准写法
+        notes += res.notes
+        if res.rel_dir is None:
+            decision = REVIEW
+        elif res.status == "new_folder":
+            # 只是在已有位置下新建一个“词表里已有的工序”文件夹 → 常规情况，直接可归档；
+            # 新位置、新大类或词表外的工序 → 需人工确认
+            vocab = {_pk(x) for x in self.tree.processes(it.category, it.sub_part)
+                     + self.tree.processes(it.category, it.sub_part, it.location)}
+            only_proc = (res.new_dirs == [res.rel_dir] and _pk(it.process) in vocab)
+            decision = READY if only_proc else CONFIRM
+        elif res.status == "ok":
+            decision = READY
+        else:
+            decision = CONFIRM
+        if not it.user_edited:
+            if ai and not ai.get("is_construction", True):
+                decision, notes = REVIEW, notes + ["AI 判断不是施工照片"]
+            if ai.get("conflict"):
+                notes.append("水印与画面不一致")
+                decision = CONFIRM if decision == READY else decision
+            if ai.get("need_review"):
+                notes.append("AI 拿不准：" + (ai.get("review_reason") or ""))
+                decision = CONFIRM if decision == READY else decision
+        elif res.rel_dir is not None:
+            decision = READY      # 人工确认/修改过的，直接可归档
+        if not it.date:
+            notes.append("拍摄日期不详")
+        it.decision, it.notes = decision, notes
+
+    def preview(self, index: int, **fields) -> Item:
+        """不改动列表，预览把第 index 张改成 fields 后的去向和新文件名（界面实时显示用）。"""
+        it = self.items[index]
+        vals = {k: ((v or None) if isinstance(v, str) else v) for k, v in fields.items()}
+        tmp = replace(it, notes=[], new_dirs=[], user_edited=True, **vals)
+        if tmp.status in ("new", "failed"):
+            tmp.status = "failed"
+        self._plan_item(tmp)
+        tmp.new_name = None
+        if tmp.decision in (READY, CONFIRM) and tmp.target_dir:
+            prefix = self._render(tmp, "\0")
+            names = self._existing_names(tmp.target_dir) + [
+                o.new_name for o in self.items
+                if o is not it and o.target_dir == tmp.target_dir and o.new_name
+                and o.decision in (READY, CONFIRM)]
+            tmp.new_name = (prefix.replace("\0", f"{_max_seq(names, prefix) + 1:03d}")
+                            + Path(it.name).suffix.lower())
+        return tmp
+
+    def review_dest(self) -> str:
+        return f"{REVIEW_DIR}/{time.strftime('%Y%m%d-%H%M')}"
 
     def _render(self, it: Item, seq: str) -> str:
         part = it.location or ""
@@ -452,7 +592,7 @@ class Organizer:
         for it in self.items:
             if it.decision in (READY, CONFIRM) and it.target_dir:
                 groups.setdefault(it.target_dir, []).append(it)
-            elif it.decision != DONE:
+            elif it.decision not in FINISHED:
                 it.new_name = None
         for tdir, its in groups.items():
             its.sort(key=lambda x: (x.date or "9999", x.exif_time or "", x.name))
@@ -477,7 +617,7 @@ class Organizer:
         """人工修改（批量）。fields 可含 category/location/sub_part/process/date。"""
         for i in indices:
             it = self.items[i]
-            if it.decision == DONE or it.status in ("dup_archive", "unreadable"):
+            if it.decision in FINISHED or it.status in ("dup_archive", "unreadable"):
                 continue
             for k, v in fields.items():
                 setattr(it, k, (v or None) if isinstance(v, str) else v)
@@ -501,7 +641,7 @@ class Organizer:
     def set_skip(self, indices: list[int], skip: bool = True):
         for i in indices:
             it = self.items[i]
-            if it.decision == DONE:
+            if it.decision in FINISHED or it.status == "unreadable":
                 continue
             if skip:
                 it.decision = SKIP
@@ -525,7 +665,20 @@ class Organizer:
                 c[it.decision] = c.get(it.decision, 0) + 1
         c["total"] = len(self.items)
         c["unrecognized"] = sum(1 for it in self.items if it.status == "new")
+        c["unreadable"] = sum(1 for it in self.items if it.status == "unreadable")
+        c["dup"] = sum(1 for it in self.items if it.status in ("dup_batch", "dup_archive"))
+        formal, review = self._archive_todo()
+        c["to_formal"], c["to_review"] = len(formal), len(review)
         return c
+
+    def _archive_todo(self) -> tuple[list[Item], list[Item]]:
+        """本次“确认归档”实际要写入 正式目录 / 人工复核区 的照片。"""
+        formal = [it for it in self.items
+                  if it.decision == READY and it.target_dir and it.new_name]
+        review = [it for it in self.items
+                  if self.review_unresolved and it.decision in (CONFIRM, REVIEW)
+                  and it.status not in ("unreadable", "new")]     # 未识别的留在列表里，等识别
+        return formal, review
 
     # ------------------------------------------------------------------ 归档
     def archive(self, progress=print) -> dict:
@@ -534,10 +687,9 @@ class Organizer:
         batch_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
         created_dirs: list[str] = []
         res = {"archived": 0, "review": 0, "errors": [], "batch_id": batch_id}
-        review_sub = f"{REVIEW_DIR}/{time.strftime('%Y%m%d-%H%M')}"
-        todo = [it for it in self.items if it.decision == READY or
-                (self.review_unresolved and it.decision in (CONFIRM, REVIEW)
-                 and it.status not in ("unreadable", "new"))]     # 未识别的留在列表里，等识别
+        review_sub = self.review_dest()
+        formal, review = self._archive_todo()
+        todo = formal + review
         for i, it in enumerate(todo, 1):
             to_review = it.decision != READY
             tdir = review_sub if to_review else it.target_dir
@@ -549,8 +701,8 @@ class Organizer:
                 log.exception("归档失败 %s", it.src)
                 continue
             it.archived_to = dest_rel
-            self._log(batch_id, it, dest_rel, "复核区" if to_review else "已归档")
-            it.decision = DONE
+            self._log(batch_id, it, dest_rel, LOG_REVIEW if to_review else LOG_FORMAL)
+            it.decision = SENT if to_review else DONE
             res["review" if to_review else "archived"] += 1
             if i % 20 == 0:
                 progress(f"正在复制 {i}/{len(todo)}…")
@@ -603,11 +755,13 @@ class Organizer:
             self.store.conn.execute(
                 "INSERT INTO archive_log (batch_id, ts, root, src_path, src_name, sha256, "
                 "dest_rel, size, category, location, sub_part, process, shoot_date, "
-                "photographer, decision, note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "photographer, decision, note, origin_kind, origin_container, origin_rel) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (batch_id, datetime.now().isoformat(timespec="seconds"), str(self.root),
                  it.src, it.name, it.sha256, dest_rel, it.size, it.category, it.location,
                  it.sub_part, it.process, it.date, ai.get("photographer"), decision,
-                 "；".join(it.notes) + ((" | " + ai["scene"]) if ai.get("scene") else "")))
+                 "；".join(it.notes) + ((" | " + ai["scene"]) if ai.get("scene") else ""),
+                 it.origin_kind, it.origin_container, it.origin_rel))
             self.store.conn.commit()
 
     def last_batch(self) -> dict | None:
@@ -616,16 +770,18 @@ class Organizer:
             (str(self.root),)).fetchone()
         if not r:
             return None
-        n = self.store.conn.execute(
-            "SELECT COUNT(*) FROM archive_log WHERE batch_id=? AND undone=0",
-            (r["batch_id"],)).fetchone()[0]
-        return {"batch_id": r["batch_id"], "ts": r["ts"], "files": n}
+        rows = self.store.conn.execute(
+            "SELECT decision FROM archive_log WHERE batch_id=? AND undone=0",
+            (r["batch_id"],)).fetchall()
+        n_rev = sum(1 for x in rows if LEGACY_LOG_TEXT.get(x[0], x[0]) == LOG_REVIEW)
+        return {"batch_id": r["batch_id"], "ts": r["ts"], "files": len(rows),
+                "formal": len(rows) - n_rev, "review": n_rev}
 
     def undo_last(self) -> dict:
         """撤销上一批：删除本软件复制进去的文件（校验内容一致才删），删除本批新建的空文件夹。"""
         b = self.last_batch()
         if not b:
-            return {"removed": 0, "kept": 0}
+            return {"removed": 0, "kept": 0, "ledger_rows_removed": 0}
         removed = kept = 0
         rows = self.store.conn.execute(
             "SELECT id, dest_rel, sha256, src_path FROM archive_log WHERE batch_id=? AND undone=0",
@@ -654,7 +810,7 @@ class Organizer:
             self.store.conn.commit()
         srcs = {r["src_path"] for r in rows}
         for it in self.items:
-            if it.src in srcs and it.decision == DONE:
+            if it.src in srcs and it.decision in FINISHED:
                 it.archived_to = None
                 it.decision = REVIEW
         self.plan()
@@ -663,35 +819,81 @@ class Organizer:
         try:
             self.export_ledger()
         except Exception:
-            pass
+            log.exception("撤销后更新台账失败")
         self.save_batch()
-        return {"removed": removed, "kept": kept}
+        return {"removed": removed, "kept": kept, "ledger_rows_removed": len(rows)}
 
-    def export_ledger(self) -> Path:
-        """导出影像台账（本软件归档过的全部照片）到 归档目录/_整理记录/影像台账.xlsx。"""
+    LEDGER_HEAD = ["序号", "工程大类", "位置", "子部位", "工序", "拍摄日期", "拍摄人", "照片来源",
+                   "原始文件名", "归档文件名", "存储路径", "归档状态", "归档时间", "备注",
+                   "来源压缩包/文件夹（完整路径）"]
+
+    def ledger_path(self) -> Path:
+        return self.root / LEDGER_DIR / "影像台账.xlsx"
+
+    def ledger_rows(self) -> list[dict]:
+        """台账内容（本软件在此归档目录归档过、且未撤销的照片）。"""
         rows = self.store.conn.execute(
             "SELECT * FROM archive_log WHERE root=? AND undone=0 ORDER BY id",
             (str(self.root),)).fetchall()
+        out = []
+        for r in rows:
+            kind, cont, rel = r["origin_kind"], r["origin_container"], r["origin_rel"]
+            if not kind:                       # 旧版本记录：从解压目录还原压缩包来源
+                kind, cont, rel = self._legacy_origin(r["src_path"])
+            out.append({
+                "category": r["category"], "location": r["location"], "sub_part": r["sub_part"],
+                "process": r["process"], "shoot_date": r["shoot_date"],
+                "photographer": r["photographer"],
+                "origin": origin_text(kind, cont, rel, r["src_path"]),
+                "src_name": r["src_name"], "dest_name": Path(r["dest_rel"]).name,
+                "dest_dir": str(Path(r["dest_rel"]).parent),
+                "status": LEGACY_LOG_TEXT.get(r["decision"], r["decision"]),
+                "ts": r["ts"], "note": r["note"], "container": cont or "",
+                "dest_rel": r["dest_rel"]})
+        return out
+
+    def _legacy_origin(self, src_path: str) -> tuple[str | None, str | None, str | None]:
+        src = Path(src_path)
+        unz = (self.settings.work_dir / "unzipped").resolve()
+        try:
+            rel = src.resolve().relative_to(unz)
+        except (ValueError, OSError):
+            return "file", str(src.parent), src.name
+        h, inner = rel.parts[0], Path(*rel.parts[1:]).as_posix()
+        try:
+            z = json.loads((unz / f"{h}.source.json").read_text(encoding="utf-8"))["zip"]
+            return "zip", z, inner
+        except (OSError, ValueError, KeyError):
+            return "zip", f"（旧记录，原压缩包未知，解压目录 {h}）", inner
+
+    def export_ledger(self) -> Path:
+        """导出影像台账（本软件归档过的全部照片）到 归档目录/_整理记录/影像台账.xlsx。
+        台账每次按归档记录完整重写，撤销后对应行会消失。"""
+        rows = self.ledger_rows()
         wb = Workbook()
         ws = wb.active
         ws.title = "影像台账"
-        head = ["序号", "工程大类", "位置", "子部位", "工序", "拍摄日期", "拍摄人", "照片来源",
-                "原始文件名", "归档文件名", "存储路径", "复核状态", "归档时间", "备注"]
-        ws.append(head)
+        ws.append(self.LEDGER_HEAD)
         for i, r in enumerate(rows, 1):
             ws.append([i, r["category"], r["location"], r["sub_part"], r["process"],
-                       r["shoot_date"], r["photographer"], str(Path(r["src_path"]).parent),
-                       r["src_name"], Path(r["dest_rel"]).name,
-                       str(Path(r["dest_rel"]).parent), r["decision"], r["ts"], r["note"]])
+                       r["shoot_date"], r["photographer"], r["origin"], r["src_name"],
+                       r["dest_name"], r["dest_dir"], r["status"], r["ts"], r["note"],
+                       r["container"]])
         for c in ws[1]:
             c.font = Font(bold=True)
-        for col, w in zip("ABCDEFGHIJKLMN", (6, 12, 12, 8, 20, 11, 8, 30, 28, 30, 40, 8, 18, 40)):
+        for col, w in zip("ABCDEFGHIJKLMNO",
+                          (6, 12, 12, 8, 20, 11, 8, 40, 28, 30, 40, 12, 18, 40, 50)):
             ws.column_dimensions[col].width = w
         ws.freeze_panes = "A2"
         ws.auto_filter.ref = ws.dimensions
+        n_formal = sum(1 for r in rows if r["status"] == LOG_FORMAL)
+        s2 = wb.create_sheet("汇总")
+        for row in (["归档状态", "张数"], [LOG_FORMAL, n_formal],
+                    [LOG_REVIEW, len(rows) - n_formal], ["合计", len(rows)]):
+            s2.append(row)
         d = self.root / LEDGER_DIR
         d.mkdir(exist_ok=True)
-        out = d / "影像台账.xlsx"
+        out = self.ledger_path()
         try:
             wb.save(out)
         except PermissionError:               # 台账正被 Excel 打开
@@ -704,7 +906,7 @@ class Organizer:
         self.batch_file.parent.mkdir(parents=True, exist_ok=True)
         data = {"root": str(self.root), "template": self.template,
                 "model_key": self.model_key,
-                "items": [asdict(it) for it in self.items if it.decision != DONE]}
+                "items": [asdict(it) for it in self.items if it.decision not in FINISHED]}
         tmp = self.batch_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, self.batch_file)
@@ -719,8 +921,34 @@ class Organizer:
         fields = set(Item.__dataclass_fields__)
         self.items = [Item(**{k: v for k, v in d.items() if k in fields})
                       for d in data.get("items", []) if Path(d["src"]).exists()]
+        for it in self.items:
+            if it.decision == DONE and (it.archived_to or "").startswith(REVIEW_DIR):
+                it.decision = SENT
+            if not it.origin_kind:
+                self._fill_legacy_origin(it)
         self.refresh_stale()
         return len(self.items)
+
+
+    def _fill_legacy_origin(self, it: Item):
+        """旧版本批次记录没有来源字段：按 source_root 还原（ZIP 的 source_root 就是压缩包路径）。"""
+        root = Path(it.source_root)
+        if root.suffix.lower() == ".zip":
+            dest = self._zip_dest(root)
+            try:
+                rel = Path(it.src).resolve().relative_to(dest.resolve()).as_posix()
+            except ValueError:
+                rel = it.name
+            it.origin_kind, it.origin_container, it.origin_rel = "zip", str(root.resolve()), rel
+            if dest.exists():
+                self._write_zip_manifest(root, dest)
+        else:
+            try:
+                rel = Path(it.src).relative_to(root).as_posix()
+                it.origin_kind = "folder" if rel != it.name or root != Path(it.src).parent else "file"
+            except ValueError:
+                rel, it.origin_kind = it.name, "file"
+            it.origin_container, it.origin_rel = str(root), rel
 
 
 def _max_seq(names: list[str], prefix: str) -> int:

@@ -204,3 +204,17 @@ def test_gui_main_smoke(settings, tmp_path, monkeypatch):
     assert len(list(src.glob("*.jpg"))) == 6          # 原图未动
     assert not errors, errors
     w.close()
+
+
+def test_acceptance_script(tmp_path):
+    """打包验收脚本（与 Windows EXE 上运行的是同一份）在源码下也能全部通过。"""
+    import json
+    import subprocess
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", PYTHONUTF8="1")
+    out = tmp_path / "验收"
+    p = subprocess.run([sys.executable, str(ROOT / "run_app.py"), "--acceptance", str(out)],
+                       env=env, cwd=str(tmp_path), capture_output=True, text=True, timeout=300)
+    rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    failed = [c for c in rep["checks"] if not c["ok"]]
+    assert p.returncode == 0 and rep["passed"], (failed, rep.get("error"))
+    assert len(rep["checks"]) >= 30

@@ -4,7 +4,10 @@
 """
 from __future__ import annotations
 
+import logging
 import os
+
+log = logging.getLogger("photo_sorter")
 
 SERVICE = "photo-organizer"
 ACCOUNT = "dashscope-api-key"
@@ -32,13 +35,15 @@ def keyring_available() -> bool:
 
 
 def get_api_key(env_name: str = "DASHSCOPE_API_KEY") -> str | None:
+    """读取密钥。凭据管理器任何异常（如受限会话中的 CredRead: WinError 5 拒绝访问）
+    都不能让程序退出：记录日志后改用环境变量。"""
     if _backend_ok():
         try:
             v = keyring.get_password(SERVICE, ACCOUNT)
             if v:
                 return v
-        except KeyringError:
-            pass
+        except Exception as e:  # noqa: BLE001  pywintypes.error / OSError / KeyringError
+            log.warning("读取凭据管理器失败，改用环境变量：%s", type(e).__name__)
     return os.environ.get(env_name) or None
 
 
@@ -50,7 +55,8 @@ def save_api_key(key: str) -> bool:
     try:
         keyring.set_password(SERVICE, ACCOUNT, key)
         return True
-    except KeyringError:
+    except Exception as e:  # noqa: BLE001
+        log.warning("写入凭据管理器失败：%s", type(e).__name__)
         return False
 
 
