@@ -12,6 +12,7 @@ api:
   max_retries: 3
   concurrency: 3               # 并发请求数
   use_json_mode: true          # 请求 response_format=json_object；模型不支持时改为 false
+  max_tokens: 4096             # 每次回复的输出额度；思考型模型额度不够会回复为空（软件会自动加大重试一次）
 
 # 模型档案。价格单位：元 / 百万 Token。
 # !!! 价格为开发时参考值，使用前请在阿里云百炼「模型价格」页面核实并修改 !!!

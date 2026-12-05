@@ -25,29 +25,60 @@ class ApiResponse:
     output_tokens: int
     latency_s: float
     request_id: str | None = None
+    finish_reason: str | None = None
+    reasoning_chars: int = 0          # 深度思考内容的字数（不参与解析）
+
+
+def empty_reply_reason(resp: "ApiResponse") -> str:
+    """模型回复内容为空时给出原因说明。"""
+    if resp.finish_reason == "length":
+        why = ("输出额度用完了" + ("，基本都耗在“深度思考”上" if resp.reasoning_chars else "") +
+               "。可在“工具 → 接口与模型设置”里把该档的深度思考设为“关闭”，或换模型")
+    elif resp.finish_reason in ("content_filter", "sensitive"):
+        why = "被服务商的内容审核拦截"
+    else:
+        why = (f"结束原因 {resp.finish_reason or '未知'}；"
+               "该模型可能不支持图片输入，请在“接口与模型设置”里点“测试”确认")
+    return f"模型回复为空（{why}）"
 
 
 class OpenAICompatClient:
     """百炼 / 其他 OpenAI 兼容视觉模型。密钥只保存在内存，不写日志。"""
 
     def __init__(self, base_url: str, api_key: str, timeout_s: float = 90,
-                 max_retries: int = 3, use_json_mode: bool = True):
+                 max_retries: int = 3, use_json_mode: bool = True, max_tokens: int = 4096):
         if not api_key:
             raise ApiError("未设置 API 密钥环境变量")
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.max_retries = max_retries
         self.use_json_mode = use_json_mode
+        self.max_tokens = max_tokens
         self._http = httpx.Client(timeout=timeout_s,
                                   headers={"Authorization": f"Bearer {api_key}"})
 
     def close(self):
         self._http.close()
 
-    def chat(self, model: ModelProfile, messages: list[dict], max_tokens: int = 1024) -> ApiResponse:
+    def chat(self, model: ModelProfile, messages: list[dict],
+             max_tokens: int | None = None) -> ApiResponse:
+        """调用一次；思考型模型把输出额度用完、回复为空时，自动加大额度再试一次（费用累计）。"""
+        mt = max_tokens or self.max_tokens
+        r = self._chat_once(model, messages, mt)
+        if not r.content.strip() and r.finish_reason == "length" and mt < 16384:
+            r2 = self._chat_once(model, messages, min(mt * 4, 16384))
+            r2.input_tokens += r.input_tokens
+            r2.output_tokens += r.output_tokens
+            r2.latency_s += r.latency_s
+            r = r2
+        return r
+
+    def _chat_once(self, model: ModelProfile, messages: list[dict], max_tokens: int) -> ApiResponse:
         body = {"model": model.name, "messages": messages, "max_tokens": max_tokens,
                 "temperature": 0.1}
         if self.use_json_mode:
             body["response_format"] = {"type": "json_object"}
+        if getattr(model, "thinking", None) is not None:
+            body["enable_thinking"] = bool(model.thinking)   # 百炼等支持的“深度思考”开关
         last: Exception | None = None
         extra = 0  # 去掉 JSON 模式的那次重试不占用常规重试次数
         for attempt in range(self.max_retries + 2):
@@ -60,8 +91,16 @@ class OpenAICompatClient:
                 if r.status_code == 200:
                     d = r.json()
                     u = d.get("usage") or {}
+                    ch = (d.get("choices") or [{}])[0]
+                    msg_ = ch.get("message") or {}
+                    content = msg_.get("content") or ""
+                    if isinstance(content, list):     # 少数服务商按分段返回
+                        content = "".join(x.get("text", "") if isinstance(x, dict) else str(x)
+                                          for x in content)
                     return ApiResponse(
-                        content=d["choices"][0]["message"].get("content") or "",
+                        content=content,
+                        finish_reason=ch.get("finish_reason"),
+                        reasoning_chars=len(msg_.get("reasoning_content") or ""),
                         input_tokens=int(u.get("prompt_tokens", 0)),
                         output_tokens=int(u.get("completion_tokens", 0)),
                         latency_s=time.monotonic() - t0,
@@ -99,7 +138,11 @@ def _safe_error_text(r: httpx.Response) -> str:
 
 def extract_json(text: str) -> dict:
     """从模型输出中取出 JSON 对象（兼容 ```json 包裹、前后多余文字、以及包在数组里的对象）。"""
-    s = text.strip()
+    s = (text or "").strip()
+    if not s:
+        raise ValueError("模型回复为空")
+    # 部分思考型模型把思考过程放在 <think>…</think> 里一起返回
+    s = re.sub(r"<think>.*?</think>", "", s, flags=re.S).strip() or s
     m = re.search(r"```(?:json)?\s*([\[{].*[\]}])\s*```", s, re.S)
     if m:
         s = m.group(1)

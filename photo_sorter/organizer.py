@@ -463,7 +463,7 @@ class Organizer:
         for it in self.items:
             if it.status not in ("new", "failed"):
                 continue
-            r = self.store.get_result(it.sha256, model.name, self.spec.key,
+            r = self.store.get_result(it.sha256, model.cache_id, self.spec.key,
                                       self.settings.image["max_side"])
             if r is None:
                 continue

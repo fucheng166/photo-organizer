@@ -18,6 +18,14 @@ class ModelProfile:
     price_input: float   # 元 / 百万 token
     price_output: float
     image_patch_px: int = 32
+    thinking: bool | None = None   # 深度思考：None=不指定（模型默认），False=关闭，True=开启
+
+    @property
+    def cache_id(self) -> str:
+        """结果缓存/记账用的模型标识：深度思考开关不同，结果不同，分开缓存。"""
+        if self.thinking is None:
+            return self.name
+        return f"{self.name}-{'think' if self.thinking else 'nothink'}"
 
     def cost(self, in_tokens: int, out_tokens: int) -> float:
         return (in_tokens * self.price_input + out_tokens * self.price_output) / 1_000_000
@@ -133,7 +141,8 @@ def load_settings(path: str | Path | None = None) -> Settings:
     models = {
         k: ModelProfile(key=k, name=v["name"], price_input=float(v["price_input"]),
                         price_output=float(v["price_output"]),
-                        image_patch_px=int(v.get("image_patch_px", 32)))
+                        image_patch_px=int(v.get("image_patch_px", 32)),
+                        thinking=v.get("thinking"))
         for k, v in raw["models"].items()
     }
     import logging
@@ -160,6 +169,11 @@ def save_model_settings(models: dict[str, dict], api: dict | None = None) -> Pat
         m = dict(raw["models"].get(k) or {})
         m.update(name=str(v["name"]).strip(), price_input=float(v["price_input"]),
                  price_output=float(v["price_output"]))
+        if "thinking" in v:
+            if v["thinking"] is None:
+                m.pop("thinking", None)
+            else:
+                m["thinking"] = bool(v["thinking"])
         raw["models"][k] = m
     if api:
         bad = [k for k in api if "key" in k.lower() and k != "api_key_env"]

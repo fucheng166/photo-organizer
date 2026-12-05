@@ -217,7 +217,7 @@ class ApiDialog(QDialog):
         self.settings, self.mock = settings, mock
         self._presets = PRESETS
         self.setWindowTitle("接口与模型设置")
-        self.resize(880, 700)
+        self.resize(980, 700)
         v = QVBoxLayout(self)
 
         box = QGroupBox("接口")
@@ -248,7 +248,7 @@ class ApiDialog(QDialog):
         box = QGroupBox("三档模型（识别时在主界面选择用哪一档）")
         box.setObjectName("card")
         grid = QGridLayout(box)
-        for c, t in enumerate(("档位", "模型名称", "输入价格", "输出价格", "")):
+        for c, t in enumerate(("档位", "模型名称", "输入价格", "输出价格", "深度思考", "")):
             grid.addWidget(QLabel(f"<b>{t}</b>"), 0, c)
         self.rows = {}
         for r, (k, label) in enumerate(MODELS, start=1):
@@ -262,6 +262,12 @@ class ApiDialog(QDialog):
                 sb.setDecimals(3)
                 sb.setRange(0, 1000)
                 sb.setValue(val)
+            think = QComboBox()
+            for t, val in (("模型默认", None), ("关闭（更快更省）", False), ("开启", True)):
+                think.addItem(t, val)
+            think.setCurrentIndex({None: 0, False: 1, True: 2}[m.thinking if m else None])
+            think.setToolTip("“关闭”会在请求里发送 enable_thinking=false（百炼的千问、DeepSeek 等支持）。\n"
+                             "回复为空、太慢或太贵时可关闭；不支持的服务商测试时会报错。")
             btn = QPushButton("测试")
             btn.setToolTip("用一张程序生成的测试图调用一次该模型（不上传真实照片，费用极少）")
             btn.clicked.connect(lambda _=False, k=k: self.run_test(k))
@@ -269,8 +275,9 @@ class ApiDialog(QDialog):
             grid.addWidget(name, r, 1)
             grid.addWidget(pin, r, 2)
             grid.addWidget(pout, r, 3)
-            grid.addWidget(btn, r, 4)
-            self.rows[k] = (name, pin, pout, btn)
+            grid.addWidget(think, r, 4)
+            grid.addWidget(btn, r, 5)
+            self.rows[k] = (name, pin, pout, btn, think)
         h = QHBoxLayout()
         self.btn_list = QPushButton("从服务商获取模型列表")
         self.btn_list.clicked.connect(self.fetch_models)
@@ -279,12 +286,12 @@ class ApiDialog(QDialog):
         h.addWidget(self.btn_list)
         h.addWidget(self.btn_test_all)
         h.addStretch(1)
-        grid.addLayout(h, len(MODELS) + 1, 0, 1, 5)
+        grid.addLayout(h, len(MODELS) + 1, 0, 1, 6)
         tip = QLabel("模型名称要和服务商控制台里的“模型代码”完全一致，并且要选支持图片输入的视觉模型。"
                      "价格单位：元/百万 Token，只用于估算花费和预算控制，请按服务商官方价格页填写。")
         tip.setWordWrap(True)
         tip.setObjectName("sub")
-        grid.addWidget(tip, len(MODELS) + 2, 0, 1, 5)
+        grid.addWidget(tip, len(MODELS) + 2, 0, 1, 6)
         v.addWidget(box)
 
         self.lbl_result = QLabel("点“测试”检查：接口能否连通、密钥是否有效、模型是否存在、能否看懂图片。")
@@ -377,7 +384,8 @@ class ApiDialog(QDialog):
         from .store import Store
         if k in self._busy:
             return
-        name, pin, pout, btn = self.rows[k]
+        name, pin, pout, btn, think = self.rows[k]
+        thinking = think.currentData()
         model = name.currentText().strip()
         url, js = self.ed_url.text().strip(), self.chk_json.isChecked()
         if self.mock:
@@ -400,7 +408,7 @@ class ApiDialog(QDialog):
         prices = (pin.value(), pout.value())
 
         def work():
-            res = test_model(url, key, model, js, timeout_s=60)
+            res = test_model(url, key, model, js, timeout_s=120, thinking=thinking)
             if res.input_tokens or res.output_tokens:
                 cost = (res.input_tokens * prices[0] + res.output_tokens * prices[1]) / 1e6
                 st = Store(self.settings.work_dir / "v01.db")
@@ -413,7 +421,7 @@ class ApiDialog(QDialog):
         threading.Thread(target=work, daemon=True).start()
 
     def _show_result(self, k, res):
-        name, pin, pout, btn = self.rows[k]
+        name, pin, pout, btn, _think = self.rows[k]
         self._busy.discard(k)
         btn.setEnabled(True)
         btn.setText("测试")
@@ -455,8 +463,9 @@ class ApiDialog(QDialog):
                 "api_key_env": "DASHSCOPE_API_KEY" if "dashscope" in url else "PHOTO_SORTER_API_KEY"}
 
     def values(self) -> dict:
-        return {k: {"name": n.currentText().strip(), "price_input": a.value(), "price_output": b.value()}
-                for k, (n, a, b, _btn) in self.rows.items()}
+        return {k: {"name": n.currentText().strip(), "price_input": a.value(),
+                    "price_output": b.value(), "thinking": t.currentData()}
+                for k, (n, a, b, _btn, t) in self.rows.items()}
 
 
 class MainWindow(QMainWindow):
@@ -941,7 +950,8 @@ class MainWindow(QMainWindow):
         self.cmb_model.clear()
         for k, label in MODELS:
             m = self.settings.models.get(k)
-            self.cmb_model.addItem(f"{label} · {m.name}" if m else label, k)
+            extra = {False: "（关闭思考）", True: "（开启思考）"}.get(m.thinking, "") if m else ""
+            self.cmb_model.addItem(f"{label} · {m.name}{extra}" if m else label, k)
         if cur is not None:
             self.cmb_model.setCurrentIndex(max(0, self.cmb_model.findData(cur)))
         self.cmb_model.blockSignals(False)

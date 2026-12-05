@@ -55,7 +55,7 @@ def estimate(photos, model: ModelProfile, settings: Settings, rules: CategoryRul
     pv = spec.key
     out_est = settings.budget["est_output_tokens"]
     # 用该模型最近的实际输出量校准（带“深度思考”的模型输出 Token 远多于预设值）
-    hist = store.avg_output_tokens(model.name)
+    hist = store.avg_output_tokens(model.cache_id)
     if hist:
         out_est = max(out_est, int(hist))
     text_tok = spec.text_tokens
@@ -66,7 +66,7 @@ def estimate(photos, model: ModelProfile, settings: Settings, rules: CategoryRul
         uniq.setdefault(p["sha256"], p)
     photos = list(uniq.values())
     for p in photos:
-        r = store.get_result(p["sha256"], model.name, pv, max_side)
+        r = store.get_result(p["sha256"], model.cache_id, pv, max_side)
         if r is not None and r["status"] == "ok":
             cached += 1
             continue
@@ -94,7 +94,8 @@ def make_client(settings: Settings, rules: CategoryRules, mock: bool):
     return OpenAICompatClient(api["base_url"], settings.api_key() or "",
                               timeout_s=api.get("timeout_s", 90),
                               max_retries=api.get("max_retries", 3),
-                              use_json_mode=api.get("use_json_mode", True))
+                              use_json_mode=api.get("use_json_mode", True),
+                              max_tokens=int(api.get("max_tokens", 4096)))
 
 
 def select_for_review(photos, model: ModelProfile, settings: Settings, rules: CategoryRules,
@@ -104,7 +105,7 @@ def select_for_review(photos, model: ModelProfile, settings: Settings, rules: Ca
     pv = prompt_key(rules)
     picked = []
     for p in photos:
-        r = store.get_result(p["sha256"], model.name, pv, max_side)
+        r = store.get_result(p["sha256"], model.cache_id, pv, max_side)
         if r is None:
             continue
         if r["status"] != "ok":
@@ -133,7 +134,7 @@ def run_recognition(photos, model: ModelProfile, settings: Settings,
         if p["sha256"] in seen:
             continue
         seen.add(p["sha256"])
-        r = store.get_result(p["sha256"], model.name, pv, max_side)
+        r = store.get_result(p["sha256"], model.cache_id, pv, max_side)
         if r is not None and r["status"] == "ok":
             rep.skipped_cached += 1
         else:
@@ -171,20 +172,23 @@ def run_recognition(photos, model: ModelProfile, settings: Settings,
                 resp = client.chat(model, msgs)
             in_tok, out_tok = resp.input_tokens, resp.output_tokens
             cost = model.cost(in_tok, out_tok)
-            store.log_call(task_id, model.name, sha, in_tok, out_tok, cost, True, mock)
+            store.log_call(task_id, model.cache_id, sha, in_tok, out_tok, cost, True, mock)
             try:
+                if not (resp.content or "").strip():
+                    from .vlm import empty_reply_reason
+                    raise ValueError(empty_reply_reason(resp))
                 result = spec.parse(resp.content)
                 status, err = "ok", None
             except (json.JSONDecodeError, ValueError, AttributeError, TypeError, KeyError) as e:
                 head = re.sub(r"\s+", " ", resp.content or "")[:200]
                 result, status, err = (None, "parse_error",
                                        f"{type(e).__name__}: {e}；模型原始输出开头：{head}")
-            store.save_result(sha, model.name, pv, max_side, status, resp.content,
+            store.save_result(sha, model.cache_id, pv, max_side, status, resp.content,
                               result, err, in_tok, out_tok, cost, resp.latency_s)
             return status, p["rel_path"], err
         except ApiError as e:
-            store.log_call(task_id, model.name, sha, 0, 0, 0.0, False, mock)
-            store.save_result(sha, model.name, pv, max_side, "api_error", None,
+            store.log_call(task_id, model.cache_id, sha, 0, 0, 0.0, False, mock)
+            store.save_result(sha, model.cache_id, pv, max_side, "api_error", None,
                               None, str(e), 0, 0, 0.0, None)
             if "HTTP 401" in str(e) or "HTTP 403" in str(e):
                 stop.set()

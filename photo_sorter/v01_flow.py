@@ -286,8 +286,8 @@ class V01Project:
         combos = []
         for sch in runs:
             first, _, review = sch.partition("+")
-            combos.append((self.settings.model(first).name, self.settings.image["max_side"],
-                           self.settings.model(review).name if review else None))
+            combos.append((self.settings.model(first).cache_id, self.settings.image["max_side"],
+                           self.settings.model(review).cache_id if review else None))
         try:
             r = compare(self.store, self.name, self.dir / "reports", combos, split,
                         pv=prompt_key(self.rules))
@@ -327,9 +327,9 @@ class V01Project:
                     continue
                 seen.add(sch)
                 first, _, review = sch.partition("+")
-                r = evaluate(self.store, self.name, self.settings.model(first).name,
+                r = evaluate(self.store, self.name, self.settings.model(first).cache_id,
                              self.settings.image["max_side"], self.dir / "reports",
-                             self.settings.model(review).name if review else None, pv=pv)
+                             self.settings.model(review).cache_id if review else None, pv=pv)
                 out += [r["xlsx"], r["md"]]
         for sp in self._state()["runs"]:
             r = self.results(sp)

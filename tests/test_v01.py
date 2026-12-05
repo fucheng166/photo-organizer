@@ -370,3 +370,46 @@ def test_unlabeled_folder_and_calibration(tmp_path):
     assert st.reparse("pv", lambda raw: extract_json(raw)) == 1
     err = st.get_result("s1", "m", "pv", 1280)["error"]
     assert "吊装施工" in err and "原始输出" in err
+
+
+# ---------- 用户实测：deepseek-v4.1-flash / 千问 max 大量“识别失败：Expecting value” ----------
+
+def test_empty_reply_thinking_model(monkeypatch):
+    """思考型模型把输出额度耗在思考上、content 为空：自动加大额度重试一次，费用累计；
+    仍为空时给出原因说明；深度思考开关写入请求，并单独缓存。"""
+    from photo_sorter.config import ModelProfile
+    from photo_sorter.vlm import empty_reply_reason
+    calls = []
+
+    def handler(req):
+        b = json.loads(req.content)
+        calls.append(b)
+        if b["max_tokens"] < 10000:
+            return httpx.Response(200, json={"choices": [{"finish_reason": "length", "message": {
+                "content": "", "reasoning_content": "思考" * 500}}],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": b["max_tokens"]}})
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {
+            "content": '{"primary": "基坑开挖"}'}}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 6000}})
+
+    c = OpenAICompatClient("https://x/v1", "sk-test", max_retries=0, max_tokens=4096)
+    c._http = httpx.Client(transport=httpx.MockTransport(handler))
+    m = ModelProfile(key="f", name="deepseek-v4.1-flash", price_input=1, price_output=1)
+    r = c.chat(m, [{"role": "user", "content": "x"}])
+    assert r.content and len(calls) == 2 and calls[1]["max_tokens"] == 16384
+    assert r.input_tokens == 2000 and r.output_tokens == 4096 + 6000
+    assert "enable_thinking" not in calls[0]
+
+    calls.clear()
+    m2 = ModelProfile(key="f", name="deepseek-v4.1-flash", price_input=1, price_output=1,
+                      thinking=False)
+    c.chat(m2, [{"role": "user", "content": "x"}])
+    assert calls[0]["enable_thinking"] is False
+    assert m2.cache_id == "deepseek-v4.1-flash-nothink" and m.cache_id == m.name
+
+    from photo_sorter.vlm import ApiResponse
+    msg = empty_reply_reason(ApiResponse("", 1, 1, 0.1, finish_reason="length", reasoning_chars=900))
+    assert "深度思考" in msg and "关闭" in msg
+    with pytest.raises(ValueError, match="为空"):
+        extract_json("")
+    assert extract_json('<think>先看水印{"x":1}</think>{"primary": "回填"}') == {"primary": "回填"}
