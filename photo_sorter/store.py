@@ -110,6 +110,31 @@ class Store:
                  datetime.now().isoformat(timespec="seconds")))
             self.conn.commit()
 
+    def reparse(self, prompt_version: str, parse) -> int:
+        """用当前的解析程序重新解析已缓存的模型原始输出（不重新调用 API，不花钱）。
+        用于修复解析缺陷后让已付费的结果直接生效。返回结果有变化的条数。"""
+        rows = self.conn.execute(
+            "SELECT sha256, model, max_side, status, raw, result_json FROM results "
+            "WHERE prompt_version=? AND raw IS NOT NULL AND status IN ('ok', 'parse_error')",
+            (prompt_version,)).fetchall()
+        changed = []
+        for r in rows:
+            try:
+                res, status, err = parse(r["raw"]), "ok", None
+            except Exception as e:  # noqa: BLE001
+                res, status, err = None, "parse_error", f"{type(e).__name__}: {e}"
+            js = json.dumps(res, ensure_ascii=False) if res is not None else None
+            if status != r["status"] or js != r["result_json"]:
+                changed.append((status, js, err, r["sha256"], r["model"], prompt_version,
+                                r["max_side"]))
+        if changed:
+            with self._lock:
+                self.conn.executemany(
+                    "UPDATE results SET status=?, result_json=?, error=? WHERE sha256=? AND "
+                    "model=? AND prompt_version=? AND max_side=?", changed)
+                self.conn.commit()
+        return len(changed)
+
     # ---- ledger ----
     def log_call(self, task_id, model, sha256, in_tok, out_tok, cost, ok, mock=False):
         now = datetime.now()

@@ -381,3 +381,22 @@ def test_legacy_db_and_batch(tmp_path):
     assert org.ledger_rows()[0]["origin"] == "旧压缩包.zip → 班组A/旧照片.jpg"
     assert org.export_ledger().exists()
     org.close()
+
+
+def test_archive_prompt_a2_tolerant_names(tmp_path):
+    from photo_sorter.archive_prompt import ARCHIVE_PROMPT_VERSION, archive_spec, normalize_archive
+    tree = ArchiveTree.scan(make_archive(tmp_path / "归档"))
+    r = normalize_archive({"category": "风力发电机组：风机及箱变", "location": "WN05",
+                           "process": "塔筒吊装：塔筒起吊对接", "sub_part": "null"}, tree)
+    assert r["category"] == "风力发电机组" and r["process"] == "塔筒吊装" and r["sub_part"] is None
+    spec = archive_spec(tree)
+    assert ARCHIVE_PROMPT_VERSION == "a2" and spec.key.startswith("a2-")
+
+    class Img:
+        def data_url(self):
+            return "data:image/jpeg;base64,"
+    msgs = spec.build(Img(), {"exif_time": None, "device": None,
+                              "rel_path": "2026_10_01 WN12风机 t2塔筒拼装.jpg"})
+    text = msgs[1]["content"][1]["text"]
+    assert "原文件名：2026_10_01 WN12风机 t2塔筒拼装.jpg" in text and "易混工序区分要点" in text
+    assert spec.parse('[{"category": "风力发电机组", "process": "塔筒吊装"}]')["process"] == "塔筒吊装"

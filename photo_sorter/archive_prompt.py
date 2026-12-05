@@ -7,23 +7,28 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 
 from .evaluate import norm_date
+from .domain_hints import GUIDE
 from .runner import PromptSpec
 from .prompt import estimate_text_tokens
 from .tree import ArchiveTree, process_key
 from .vlm import _none_if_empty, extract_json
 
-ARCHIVE_PROMPT_VERSION = "a1"
+# a2：用户实测后调整——水印写明工序时作为主要依据（仍核对画面、记录冲突）；只输出名称；
+#     加入易混工序区分要点；提供原文件名作为线索（水印相机导出的文件名常含施工内容）
+ARCHIVE_PROMPT_VERSION = "a2"
 
 SYSTEM = """你是新能源（风电）工程资料员，负责把现场施工照片归入工序见证照片档案。
 要求：
-1. 先逐字读出照片上的水印文字（今日水印相机等），再结合画面内容判断。
-2. 工序以画面实际施工内容为主要依据，水印中的“施工内容/工序”作为重要参考；两者明显矛盾时 conflict=true。
-3. 位置编号（风机机位号如 WN05、线塔号如 NA12、道路如 6号线）主要来自水印；水印没有时，只有画面中有清楚的标识牌才可填写，否则填 null，严禁猜测。
-4. 工序尽量从对应大类的工序列表中原样选择；列表中确实没有时，写一个简短规范的工序名并令 process_is_new=true。
-5. 拍摄日期只取水印时间或提供的 EXIF 时间，没有就填 null，不得推测。
-6. 只输出一个 JSON 对象，不要输出其他文字。"""
+1. 先逐字读出照片上的水印文字（今日水印相机等）。
+2. 水印“施工内容/工序”明确写出了工序时，以它为主要依据，从工序列表中选最贴切的一项；同时必须核对画面，画面明显是另一道工序时 conflict=true 并在 reason 中说明。没有水印或水印没写工序时，依据画面判断，参考“易混工序区分要点”。
+3. 原文件名常由水印相机按施工内容自动生成（如“2026_10_01 07_12_00 WN12风机 t2塔筒拼装.jpg”），可作为线索；与水印或画面矛盾时以水印和画面为准。
+4. 位置编号（风机机位号如 WN05、线塔号如 NA12、道路如 6号线）来自水印、原文件名或画面中清楚的标识牌；都没有时填 null，严禁猜测。
+5. category、process 只填名称本身，与列表中的名称一字不差，不要附带其他文字；列表中确实没有合适工序时，写一个简短规范的工序名并令 process_is_new=true。
+6. 拍摄日期只取水印时间或提供的 EXIF 时间，没有就填 null，不得推测（不要用文件名里的日期）。
+7. 只输出一个 JSON 对象（不要输出数组），不要输出其他文字。"""
 
 SCHEMA = {
     "watermark_text": "水印全部文字原文，逐行用 | 分隔；没有水印填 null",
@@ -45,7 +50,7 @@ SCHEMA = {
 
 
 def build_context(tree: ArchiveTree) -> str:
-    L = ["大类列表及各自的位置、工序："]
+    L = [GUIDE, "", "大类列表及各自的位置、工序："]
     for cat in tree.categories:
         L.append(f"\n【{cat}】")
         units = tree.fixed_locations(cat)
@@ -68,9 +73,11 @@ def build_context(tree: ArchiveTree) -> str:
     return "\n".join(L)
 
 
-def build_user_text(context: str, exif_time: str | None, device: str | None) -> str:
+def build_user_text(context: str, exif_time: str | None, device: str | None,
+                    file_name: str | None = None) -> str:
     return "\n".join([
         context, "",
+        f"原文件名：{file_name or '无'}",
         f"EXIF 拍摄时间：{exif_time or '无'}",
         f"拍摄设备：{device or '未知'}", "",
         "按以下 JSON 结构输出（字段说明即取值要求）：",
@@ -78,16 +85,25 @@ def build_user_text(context: str, exif_time: str | None, device: str | None) -> 
     ])
 
 
+def _name_only(v):
+    """去掉模型在名称后附带的说明，如“基础浇筑：……”“基础浇筑（含养护）”。"""
+    v = _none_if_empty(v)
+    if not isinstance(v, str):
+        return v
+    v = v.strip().strip("'\"“”‘’「」《》[]【】 ")
+    return re.split(r"[：:]", v, maxsplit=1)[0].strip() or None
+
+
 def normalize_archive(parsed: dict, tree: ArchiveTree) -> dict:
     cats = tree.categories
-    raw_cat = _none_if_empty(parsed.get("category"))
+    raw_cat = _name_only(parsed.get("category"))
     cat = None
     if raw_cat:
         k = process_key(raw_cat)
         cat = next((c for c in cats if process_key(c) == k), None) or \
             next((c for c in cats if k and (k in process_key(c) or process_key(c) in k)), None)
-    proc = _none_if_empty(parsed.get("process"))
-    sub = _none_if_empty(parsed.get("sub_part"))
+    proc = _name_only(parsed.get("process"))
+    sub = _name_only(parsed.get("sub_part"))
     # 工序对齐到词表中的标准写法
     if cat and proc:
         k = process_key(proc)
@@ -127,7 +143,7 @@ def archive_spec(tree: ArchiveTree) -> PromptSpec:
             {"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": img.data_url()}},
                 {"type": "text", "text": build_user_text(context, p.get("exif_time"),
-                                                         p.get("device"))},
+                                                         p.get("device"), p.get("rel_path"))},
             ]},
         ]
 

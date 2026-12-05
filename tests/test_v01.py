@@ -229,3 +229,65 @@ def test_compare_common_subset(env):
     labeled8 = {p["rel_path"] for p in photos[:8] if p["label_category"]}
     assert r["n_common"] == len(labeled8)      # 只在两方案共同识别的照片上对比
     assert r["md"].exists() and r["xlsx"].exists()
+
+
+# ---------- 用户实测（v0.2.2 结果包）暴露的问题 ----------
+
+def test_extract_json_array_and_non_object():
+    """模型偶尔输出 [ {...} ]：取第一个对象；完全不是对象时报错（记为解析失败）。"""
+    assert extract_json('[{"primary": "钢筋绑扎"}]') == {"primary": "钢筋绑扎"}
+    assert extract_json('```json\n[{"a": 1}, {"a": 2}]\n```') == {"a": 1}
+    with pytest.raises(ValueError):
+        extract_json("[1, 2]")
+
+
+def test_primary_with_hint_appended(env):
+    """模型把“名称：判断要点”整行抄为 primary，应对齐到该分类，而不是落入兜底分类。"""
+    from photo_sorter.config import Category, CategoryRules
+    from photo_sorter.vlm import normalize_result
+    rules = CategoryRules(project_name="", categories=[
+        Category("基坑开挖", "挖掘机作业、人工掏挖", []), Category("箱变基础基坑开挖", "", []),
+        Category("钢筋绑扎", "坑内绑扎钢筋笼", []), Category("其他施工影像", "", [])],
+        fallback_category="其他施工影像", non_construction_category="")
+    for raw, want in (("钢筋绑扎：坑内绑扎钢筋笼、主筋箍筋、钢筋间距检查", "钢筋绑扎"),
+                      ("'基坑开挖：挖掘机作业'", "基坑开挖"),
+                      ("【钢筋绑扎】", "钢筋绑扎"),
+                      ("风机基础钢筋绑扎", "钢筋绑扎"),
+                      ("箱变基础基坑开挖（人工清底）", "箱变基础基坑开挖")):
+        r = normalize_result({"primary": raw, "secondary": [raw]}, rules)
+        assert r["primary"] == want, raw
+        assert not any("不在规则中" in x for x in r["review_reasons"])
+    r = normalize_result({"primary": "塔筒运输"}, rules)
+    assert r["primary"] == "其他施工影像" and r["need_review"]
+
+
+def test_reparse_cached_results(tmp_path):
+    """修复解析后，已缓存的原始输出可重新解析生效，不重新调用 API。"""
+    st = Store(tmp_path / "x.db")
+    st.save_result("s1", "m", "pv", 1280, "parse_error", '[{"primary": "A"}]', None,
+                   "AttributeError", 10, 10, 0.01, 1.0)
+    st.save_result("s2", "m", "pv", 1280, "ok", '{"primary": "B"}', {"primary": "B"},
+                   None, 10, 10, 0.01, 1.0)
+    n = st.reparse("pv", lambda raw: extract_json(raw))
+    assert n == 1
+    r = st.get_result("s1", "m", "pv", 1280)
+    assert r["status"] == "ok" and json.loads(r["result_json"]) == {"primary": "A"}
+    assert st.reparse("pv", lambda raw: extract_json(raw)) == 0
+    st.close()
+
+
+def test_keyword_hints_and_prompt_v2():
+    from photo_sorter.config import Category, CategoryRules
+    from photo_sorter.domain_hints import fill_empty_hints
+    from photo_sorter.prompt import PROMPT_VERSION, build_user_prompt
+    rules = CategoryRules(project_name="", categories=[
+        Category("箱变垫层浇筑", "", []), Category("基础垫层浇筑", "", []),
+        Category("基础二次灌浆", "", []), Category("钢筋绑扎", "用户自己写的", []),
+        Category("奇怪分类", "", [])], fallback_category="奇怪分类", non_construction_category="")
+    filled = fill_empty_hints(rules)
+    assert set(filled) == {"箱变垫层浇筑", "基础垫层浇筑", "基础二次灌浆"}
+    h = {c.name: c.hint for c in rules.categories}
+    assert "箱变" in h["箱变垫层浇筑"] and "灌浆料" in h["基础二次灌浆"]
+    assert h["钢筋绑扎"] == "用户自己写的" and h["奇怪分类"] == ""
+    text = build_user_prompt(rules, None, None)
+    assert PROMPT_VERSION == "v2" and "【箱变垫层浇筑】" in text and "易混工序区分要点" in text

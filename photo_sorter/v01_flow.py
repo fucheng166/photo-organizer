@@ -23,6 +23,7 @@ from .config import CategoryRules, Settings, load_categories, load_settings
 from .dataset import scan_dataset
 from .evaluate import compare, evaluate
 from .paths import app_dir
+from .domain_hints import fill_empty_hints
 from .prompt import prompt_key
 from .runner import estimate, make_client, run_recognition, select_for_review
 from .store import Store
@@ -101,6 +102,16 @@ class V01Project:
         self.rules: CategoryRules | None = (load_categories(self.rules_path)
                                             if self.rules_path.exists() else None)
         setup_logging(self.settings.work_dir)
+        if self.rules is not None:
+            if fill_empty_hints(self.rules):  # 旧版自动生成的空判断要点按名称补上
+                save_rules(self.rules, self.rules_path)
+            self._reparse_cached()          # 已付费结果按新解析程序重新解析（不花钱）
+
+    def _reparse_cached(self):
+        from .runner import classify_spec
+        n = self.store.reparse(prompt_key(self.rules), classify_spec(self.rules).parse)
+        if n:
+            log.info("已用新解析程序重新解析 %s 条缓存结果（不花钱）", n)
 
     def close(self):
         self.store.close()
@@ -130,6 +141,7 @@ class V01Project:
             new = [c.name for c in self.rules.categories]
         else:
             new = merge_new_folders(self.rules, counts, library)
+        fill_empty_hints(self.rules)
         save_rules(self.rules, self.rules_path)
         r = scan_dataset(self.root, self.name, self.rules, self.store,
                          self.settings.raw["dataset"]["holdout_ratio"])

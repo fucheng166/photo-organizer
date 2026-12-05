@@ -87,18 +87,27 @@ def _safe_error_text(r: httpx.Response) -> str:
 # ---------------- 解析与校验 ----------------
 
 def extract_json(text: str) -> dict:
-    """从模型输出中取出 JSON 对象（兼容 ```json 包裹或前后多余文字）。"""
+    """从模型输出中取出 JSON 对象（兼容 ```json 包裹、前后多余文字、以及包在数组里的对象）。"""
     s = text.strip()
-    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", s, re.S)
+    m = re.search(r"```(?:json)?\s*([\[{].*[\]}])\s*```", s, re.S)
     if m:
         s = m.group(1)
     try:
-        return json.loads(s)
+        v = json.loads(s)
     except json.JSONDecodeError:
         i, j = s.find("{"), s.rfind("}")
         if i >= 0 and j > i:
-            return json.loads(s[i:j + 1])
-        raise
+            v = json.loads(s[i:j + 1])
+        else:
+            raise
+    # 部分模型偶尔输出 [ {...} ]：取第一个对象
+    if isinstance(v, list):
+        v = next((x for x in v if isinstance(x, dict)), None)
+        if v is None:
+            raise ValueError("模型输出的数组中没有 JSON 对象")
+    if not isinstance(v, dict):
+        raise ValueError(f"模型输出不是 JSON 对象：{type(v).__name__}")
+    return v
 
 
 def _none_if_empty(v):
@@ -126,14 +135,14 @@ def normalize_result(parsed: dict, rules: CategoryRules) -> dict:
     wm_out["present"] = bool(wm.get("present")) or bool(wm_out["text"])
 
     raw_primary = _none_if_empty(parsed.get("primary"))
-    primary = rules.canonical(raw_primary) if raw_primary else None
+    primary = rules.canonical_loose(raw_primary) if raw_primary else None
     if primary is None:
         review.append(f"主分类不在规则中：{raw_primary!r}")
         primary = rules.fallback_category
 
     secondary = []
     for s in parsed.get("secondary") or []:
-        c = rules.canonical(str(s))
+        c = rules.canonical_loose(str(s))
         if c and c != primary and c not in secondary:
             secondary.append(c)
 

@@ -157,6 +157,10 @@ class Organizer:
         self.tree = ArchiveTree.scan(self.root)
         self.spec = archive_spec(self.tree)
         self.vocab_key = self._vocab_key()
+        try:                                  # 已付费的结果按当前解析程序重新解析（不花钱）
+            self.store.reparse(self.spec.key, self.spec.parse)
+        except Exception:  # noqa: BLE001
+            log.exception("重新解析缓存结果失败")
         self.items: list[Item] = []
         self.template = DEFAULT_TEMPLATE
         self.review_unresolved = True

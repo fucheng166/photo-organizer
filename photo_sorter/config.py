@@ -1,6 +1,8 @@
 """配置加载。API 密钥从系统凭据管理器或环境变量读取，不写入配置文件。"""
 from __future__ import annotations
 
+import re
+
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -54,6 +56,23 @@ class CategoryRules:
         stripped = s.lstrip("0123456789.-_、 ")
         if stripped != s:
             return self.canonical(stripped)
+        return None
+
+    def canonical_loose(self, label: str | None) -> str | None:
+        """模型输出的宽松对齐：先精确对齐；再去掉“名称：判断要点”中冒号后的部分、引号书名号；
+        最后取输出中包含的最长分类名（如“风机基础钢筋绑扎”→“钢筋绑扎”）。"""
+        c = self.canonical(label)
+        if c or not label:
+            return c
+        s = str(label).strip().strip("'\"“”‘’「」《》[]【】 ")
+        head = re.split(r"[：:（(]", s, maxsplit=1)[0].strip()
+        c = self.canonical(head) or self.canonical(s)
+        if c:
+            return c
+        names = [(n, cat.name) for cat in self.categories for n in [cat.name, *cat.aliases]
+                 if len(n) >= 2 and n in head]
+        if names:
+            return max(names, key=lambda x: len(x[0]))[1]
         return None
 
 

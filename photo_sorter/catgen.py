@@ -7,6 +7,7 @@ from pathlib import Path
 import yaml
 
 from .config import Category, CategoryRules
+from .domain_hints import keyword_hint
 from .imageprep import iter_images
 
 _PREFIX_CHARS = "0123456789.-_、 （）()"
@@ -41,6 +42,7 @@ def rules_from_folders(counts: Counter, library: CategoryRules,
         name = clean_name(folder)
         lib = library.canonical(name)
         hint = next((c.hint for c in library.categories if c.name == lib), "") if lib else ""
+        hint = hint or keyword_hint(name)
         if name not in cats:
             cats[name] = Category(name=name, hint=hint, aliases=[])
         if folder != name and folder not in cats[name].aliases:
@@ -85,6 +87,7 @@ def merge_new_folders(rules: CategoryRules, counts: Counter, library: CategoryRu
         name = clean_name(folder)
         lib = library.canonical(name)
         hint = next((c.hint for c in library.categories if c.name == lib), "") if lib else ""
+        hint = hint or keyword_hint(name)
         rules.categories.append(Category(name=name, hint=hint,
                                          aliases=[folder] if folder != name else []))
         added.append(name)

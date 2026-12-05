@@ -5,8 +5,10 @@ import hashlib
 import json
 
 from .config import CategoryRules
+from .domain_hints import GUIDE
 
-PROMPT_VERSION = "v1"
+# v2：只输出分类名称；水印写明工序时作为主要依据（仍须核对画面并记录冲突）；加入易混工序区分要点
+PROMPT_VERSION = "v2"
 
 
 def prompt_key(rules: CategoryRules) -> str:
@@ -16,13 +18,13 @@ def prompt_key(rules: CategoryRules) -> str:
                       ensure_ascii=False)
     return f"{PROMPT_VERSION}-{hashlib.sha1(blob.encode('utf-8')).hexdigest()[:8]}"
 
-SYSTEM_PROMPT = """你是输变电/新能源工程施工影像资料员，负责识别现场施工照片并按给定分类规则归类。
+SYSTEM_PROMPT = """你是新能源（风电）工程施工影像资料员，负责识别现场施工照片并按给定分类归类。
 严格要求：
-1. 分类必须以照片画面中实际可见的施工内容为主要依据；水印文字只是辅助线索，不能只凭水印分类。
-2. 水印中写的工序/部位与画面明显不符时，conflict 置为 true 并说明。
+1. 先逐字读出水印。水印“施工内容/工序”明确写出了工序、且能对应到分类列表中的某一项时，以该项作为 primary（现场人员拍照时填写的工序通常最准确）；同时必须核对画面，画面明显是另一道工序时 conflict 置为 true 并在 conflict_detail 说明。
+2. 没有水印、或水印没写工序时，完全依据画面中实际可见的施工内容判断，参考“易混工序区分要点”。
 3. 看不清、没有依据的信息一律填 null，严禁猜测或编造。拍摄时间只能来自水印或提供的 EXIF，不得推测。
-4. primary 必须从给定分类列表中原样选择一个；照片同时体现其他工序时放入 secondary。
-5. 只输出一个 JSON 对象，不要输出任何其他文字。"""
+4. primary 只填分类名称本身，必须与分类列表中的某个名称一字不差，不要附带判断要点或其他文字；照片同时体现其他工序时放入 secondary（同样只填名称）。
+5. 只输出一个 JSON 对象（不要输出数组），不要输出任何其他文字。"""
 
 OUTPUT_SCHEMA = {
     "is_construction": "布尔，是否为有效施工影像",
@@ -50,9 +52,12 @@ OUTPUT_SCHEMA = {
 
 def build_user_prompt(rules: CategoryRules, exif_time: str | None, device: str | None,
                       extra_context: str | None = None) -> str:
-    lines = [f"工程：{rules.project_name}" if rules.project_name else "", "分类列表（名称：判断要点）："]
+    lines = [f"工程：{rules.project_name}" if rules.project_name else "",
+             "分类列表（每行“【名称】”后面是判断要点，primary 只填【】里的名称）："]
     for c in rules.categories:
-        lines.append(f"- {c.name}：{c.hint}" if c.hint else f"- {c.name}")
+        lines.append(f"【{c.name}】{c.hint}" if c.hint else f"【{c.name}】")
+    lines.append("")
+    lines.append(GUIDE)
     lines.append("")
     lines.append(f"EXIF 拍摄时间：{exif_time or '无（不得自行推测）'}")
     if device:
