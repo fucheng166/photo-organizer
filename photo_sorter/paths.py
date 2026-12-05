@@ -18,8 +18,26 @@ def bundle_dir() -> Path:
     return PROJECT_ROOT
 
 
+def _writable(d: Path) -> bool:
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        t = d / ".write_test"
+        t.write_text("ok", encoding="utf-8")
+        t.unlink()
+        return True
+    except OSError:
+        return False
+
+
 def app_dir() -> Path:
-    """用户可写目录：exe 所在文件夹，或源码项目根目录。数据、用户配置放这里。"""
-    if is_frozen():
-        return Path(sys.executable).resolve().parent
-    return PROJECT_ROOT
+    """用户可写目录：exe 所在文件夹（便于整体拷贝），或源码项目根目录。
+
+    若 exe 放在不可写的位置（如 C:\\Program Files），改用 文档\\施工影像整理。"""
+    if not is_frozen():
+        return PROJECT_ROOT
+    d = Path(sys.executable).resolve().parent
+    if _writable(d):
+        return d
+    fallback = Path.home() / "Documents" / "施工影像整理"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
