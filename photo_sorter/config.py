@@ -128,6 +128,9 @@ def load_settings(path: str | Path | None = None) -> Settings:
                         image_patch_px=int(v.get("image_patch_px", 32)))
         for k, v in raw["models"].items()
     }
+    import logging
+    logging.getLogger(__name__).info("配置文件：%s；模型：%s", path,
+                                     "、".join(f"{k}={m.name}" for k, m in models.items()))
     work_dir = _resolve(raw.get("work_dir", "data/work"))
     work_dir.mkdir(parents=True, exist_ok=True)
     return Settings(raw=raw, work_dir=work_dir, models=models)
