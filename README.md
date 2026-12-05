@@ -1,86 +1,46 @@
 # 施工影像智能整理工具
 
-当前版本：**V0.1 视觉识别验证**（命令行）。目标是用已人工分类的照片测试云端视觉模型的识别准确率与费用。
+当前版本：**V0.1 识别测试**。用你已经人工分好类的施工照片，测试 AI 识别得准不准、要花多少钱。
 
-## 安装（Windows）
-1. 安装 Python 3.10 及以上（安装时勾选 “Add python.exe to PATH”）。
-2. 双击 `setup_windows.bat`（自动安装依赖、生成配置文件并自检），然后跳到第 4 步。手动安装则在项目目录打开 PowerShell：
+## 下载使用（推荐，不需要安装 Python）
+1. 打开本仓库右侧的 **Releases**，下载最新的 `施工影像识别测试-v…-windows.zip`。
+2. 解压，双击 `PhotoOrganizer.exe`。
+   - 第一次可以先双击 `模拟模式.bat` 熟悉操作，模拟模式不调用 API、不花钱。
+   - 如果 Windows 提示“已保护你的电脑”，点“更多信息”→“仍要运行”。
+3. 按窗口里的 ①②③④ 操作：
+
+| 步骤 | 你要做的 |
+|---|---|
+| ① 选择样本照片文件夹 | 选一个按分类放好子文件夹的样本文件夹（如 `样本\钢筋安装\*.jpg`）。子文件夹名就是分类名，不用另写规则 |
+| ② 填写 API 密钥 | 粘贴阿里云百炼的密钥（sk- 开头）→ 保存 → 测试连接 |
+| ③ 开始测试 | 依次点：试跑 → 模型对比 → 最终验证。每次开始前显示预计花费 |
+| ④ 查看结果 | 看准确率和费用；点“导出结果包”，把 zip 发给 Claude 分析 |
+
+![界面](docs/images/界面.png)
+
+## 安全
+- 原始照片只读取，不会被修改、移动或删除。
+- 上传到阿里云的是压缩副本，不含拍摄位置等 EXIF 信息；每次上传前都会弹窗确认。
+- 密钥保存在 Windows 凭据管理器，不写进任何文件。
+- 有单次 10 元、每月 50 元的花费上限，到达后自动停止；识别过的照片不会重复花钱。
+
+## 文档
+- `docs/开发进度.md`：当前进度、需要你提供的资料
+- `docs/需求文档.md`、`docs/技术设计.md`：需求与设计
+
+---
+
+## 开发者参考（源码运行与命令行）
 ```bash
 pip install -r requirements.txt
 ```
-3. 复制配置并按需修改（价格务必核实）：
 ```bash
-copy config\settings.example.yaml config\settings.yaml
+python run_app.py
 ```
-```bash
-copy config\categories.example.yaml config\categories.yaml
-```
-4. 设置 API 密钥（只存在本机环境变量里，不要写进任何文件）：
-```bash
-setx DASHSCOPE_API_KEY "你的密钥"
-```
-设置后需重新打开 PowerShell。
+加 `--mock` 为模拟模式。命令行工具 `scripts/v01.py` 提供同样的功能（`scan`、`run`、`escalate`、`report`、`compare`、`probe`、`spend`），用法见文件开头注释。
 
-## V0.1 测试步骤
+测试：
 ```bash
-python scripts/v01.py scan D:\样本照片 --name test1
+python -m pytest -q
 ```
-扫描后会显示各分类张数、dev/holdout 划分，以及无法对齐到分类规则的文件夹名（在 categories.yaml 的 aliases 中补充后重新 scan）。
-
-```bash
-python scripts/v01.py labels-export --name test1
-```
-（可选）在生成的 `data/work/test1_标注.xlsx` 中补充线路、塔号、拍摄日期，再导入：
-```bash
-python scripts/v01.py labels-import --name test1 data/work/test1_标注.xlsx
-```
-
-单张试调用，确认接口正常：
-```bash
-python scripts/v01.py probe D:\样本照片\钢筋安装\IMG_001.jpg --model plus
-```
-
-预估费用、小批量试跑、生成报告：
-```bash
-python scripts/v01.py estimate --name test1 --model plus --split dev
-```
-```bash
-python scripts/v01.py run --name test1 --model plus --split dev --limit 30
-```
-```bash
-python scripts/v01.py report --name test1 --model plus
-```
-
-两级策略（低成本模型首轮，疑难照片交强模型）：
-```bash
-python scripts/v01.py run --name test1 --model flash
-```
-```bash
-python scripts/v01.py escalate --name test1 --from flash --to max
-```
-```bash
-python scripts/v01.py report --name test1 --model flash --review-model max
-```
-
-对比分辨率：任意命令加 `--max-side 1024`。
-
-多方案对比（只在所有方案都识别过的同一批照片上比较，保证公平）：
-```bash
-python scripts/v01.py compare --name test1 --split dev
-```
-```bash
-python scripts/v01.py compare --name test1 --split holdout --plan flash@1280 plus@1280 flash@1280+max
-```
-
-错误原因分析：在评估报告 Excel「明细」页筛选“正确=×”的行，对照画面描述和分类依据，在最后一列填写错误原因（如：水印误导、工序相近、画面不清、人工标注有误），便于汇总调整提示词。
-
-查看累计费用：`python scripts/v01.py spend`。
-
-不花钱试运行流程：`run`/`escalate`/`probe` 加 `--mock`（模拟结果，不代表真实准确率）。
-
-## 安全说明
-- 原始照片只读，不会被修改、移动或删除；所有生成文件在 `data/work/`。
-- 上传的是去除 EXIF/GPS 的压缩副本。
-- 中断（Ctrl+C）后重新执行同一命令，已完成的照片自动跳过，不重复计费。
-
-文档：`docs/需求文档.md`、`docs/技术设计.md`、`docs/开发进度.md`。
+推送到 main 后，GitHub Actions 会在 Windows 上运行测试并打包；推送 `v*` 标签时自动发布到 Releases。

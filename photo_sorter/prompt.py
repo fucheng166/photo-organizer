@@ -1,11 +1,20 @@
 """提示词构建。修改提示词内容必须升级 PROMPT_VERSION（缓存键的一部分）。"""
 from __future__ import annotations
 
+import hashlib
 import json
 
 from .config import CategoryRules
 
 PROMPT_VERSION = "v1"
+
+
+def prompt_key(rules: CategoryRules) -> str:
+    """缓存用的提示词标识 = 提示词版本 + 分类规则内容哈希。
+    用户修改分类或判断要点后自动视为新提示词，不会误用旧缓存。"""
+    blob = json.dumps([rules.project_name, [(c.name, c.hint) for c in rules.categories]],
+                      ensure_ascii=False)
+    return f"{PROMPT_VERSION}-{hashlib.sha1(blob.encode('utf-8')).hexdigest()[:8]}"
 
 SYSTEM_PROMPT = """你是输变电/新能源工程施工影像资料员，负责识别现场施工照片并按给定分类规则归类。
 严格要求：

@@ -1,13 +1,12 @@
-"""配置加载。API 密钥只从环境变量读取。"""
+"""配置加载。API 密钥从系统凭据管理器或环境变量读取，不写入配置文件。"""
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+from .paths import PROJECT_ROOT, app_dir, bundle_dir  # noqa: F401
 
 
 @dataclass
@@ -83,19 +82,26 @@ class Settings:
         return self.models[key]
 
     def api_key(self) -> str | None:
-        return os.environ.get(self.api.get("api_key_env", "DASHSCOPE_API_KEY"))
+        from .secret_store import get_api_key
+        return get_api_key(self.api.get("api_key_env", "DASHSCOPE_API_KEY"))
 
 
 def _resolve(p: str | Path) -> Path:
     p = Path(p)
-    return p if p.is_absolute() else PROJECT_ROOT / p
+    return p if p.is_absolute() else app_dir() / p
+
+
+def _default_config(name: str) -> Path:
+    """优先用户配置（程序目录/config/name.yaml），否则内置样例。"""
+    user = app_dir() / "config" / f"{name}.yaml"
+    if user.exists():
+        return user
+    return bundle_dir() / "config" / f"{name}.example.yaml"
 
 
 def load_settings(path: str | Path | None = None) -> Settings:
     if path is None:
-        path = PROJECT_ROOT / "config" / "settings.yaml"
-        if not path.exists():
-            path = PROJECT_ROOT / "config" / "settings.example.yaml"
+        path = _default_config("settings")
     raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     models = {
         k: ModelProfile(key=k, name=v["name"], price_input=float(v["price_input"]),
@@ -110,9 +116,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
 
 def load_categories(path: str | Path | None = None) -> CategoryRules:
     if path is None:
-        path = PROJECT_ROOT / "config" / "categories.yaml"
-        if not path.exists():
-            path = PROJECT_ROOT / "config" / "categories.example.yaml"
+        path = _default_config("categories")
     raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     cats = [Category(name=c["name"], hint=c.get("hint", "") or "",
                      aliases=list(c.get("aliases") or [])) for c in raw["categories"]]

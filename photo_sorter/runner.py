@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from .budget import BudgetExceeded, BudgetGuard
 from .config import CategoryRules, ModelProfile, Settings
 from .imageprep import estimate_image_tokens, prepare_image
-from .prompt import PROMPT_VERSION, build_messages, build_user_prompt, estimate_text_tokens
+from .prompt import build_messages, build_user_prompt, estimate_text_tokens, prompt_key
 from .store import Store
 from .vlm import ApiError, MockClient, OpenAICompatClient, extract_json, normalize_result
 
@@ -29,6 +29,7 @@ class Estimate:
 def estimate(photos, model: ModelProfile, settings: Settings, rules: CategoryRules,
              store: Store) -> Estimate:
     max_side = settings.image["max_side"]
+    pv = prompt_key(rules)
     out_est = settings.budget["est_output_tokens"]
     text_tok = estimate_text_tokens(build_user_prompt(rules, "2026-01-01 00:00:00", "X")) + 200
     cached = 0
@@ -38,7 +39,7 @@ def estimate(photos, model: ModelProfile, settings: Settings, rules: CategoryRul
         uniq.setdefault(p["sha256"], p)
     photos = list(uniq.values())
     for p in photos:
-        r = store.get_result(p["sha256"], model.name, PROMPT_VERSION, max_side)
+        r = store.get_result(p["sha256"], model.name, pv, max_side)
         if r is not None and r["status"] == "ok":
             cached += 1
             continue
@@ -69,9 +70,30 @@ def make_client(settings: Settings, rules: CategoryRules, mock: bool):
                               use_json_mode=api.get("use_json_mode", True))
 
 
-def run_recognition(photos, model: ModelProfile, settings: Settings, rules: CategoryRules,
-                    store: Store, client, mock: bool = False, progress=print) -> RunReport:
+def select_for_review(photos, model: ModelProfile, settings: Settings, rules: CategoryRules,
+                      store: Store) -> list:
+    """首轮结果中需复核、有冲突或失败的照片（用于交给更强模型）。"""
     max_side = settings.image["max_side"]
+    pv = prompt_key(rules)
+    picked = []
+    for p in photos:
+        r = store.get_result(p["sha256"], model.name, pv, max_side)
+        if r is None:
+            continue
+        if r["status"] != "ok":
+            picked.append(p)
+            continue
+        res = json.loads(r["result_json"])
+        if res["need_review"] or res["conflict"]:
+            picked.append(p)
+    return picked
+
+
+def run_recognition(photos, model: ModelProfile, settings: Settings, rules: CategoryRules,
+                    store: Store, client, mock: bool = False, progress=print,
+                    stop_event: threading.Event | None = None) -> RunReport:
+    max_side = settings.image["max_side"]
+    pv = prompt_key(rules)
     quality = settings.image.get("jpeg_quality", 85)
     task_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
     rep = RunReport(task_id=task_id)
@@ -82,20 +104,20 @@ def run_recognition(photos, model: ModelProfile, settings: Settings, rules: Cate
         if p["sha256"] in seen:
             continue
         seen.add(p["sha256"])
-        r = store.get_result(p["sha256"], model.name, PROMPT_VERSION, max_side)
+        r = store.get_result(p["sha256"], model.name, pv, max_side)
         if r is not None and r["status"] == "ok":
             rep.skipped_cached += 1
         else:
             todo.append(p)
     if not todo:
-        progress("全部已有缓存结果，无需调用 API。")
+        progress("这些照片之前已识别过，直接使用已有结果，不再花费。")
         return rep
 
     est = estimate(todo, model, settings, rules, store)
     per_call = est.cost / max(1, est.to_call) * 1.5    # 留 50% 余量
     guard = BudgetGuard(store, settings.budget["task_limit_yuan"],
                         settings.budget["monthly_limit_yuan"], per_call, mock=mock)
-    stop = threading.Event()
+    stop = stop_event if stop_event is not None else threading.Event()
     lock = threading.Lock()
 
     def work(p):
@@ -126,12 +148,12 @@ def run_recognition(photos, model: ModelProfile, settings: Settings, rules: Cate
                 status, err = "ok", None
             except (json.JSONDecodeError, ValueError, AttributeError, TypeError) as e:
                 result, status, err = None, "parse_error", f"{type(e).__name__}: {e}"
-            store.save_result(sha, model.name, PROMPT_VERSION, max_side, status, resp.content,
+            store.save_result(sha, model.name, pv, max_side, status, resp.content,
                               result, err, in_tok, out_tok, cost, resp.latency_s)
             return status, p["rel_path"], err
         except ApiError as e:
             store.log_call(task_id, model.name, sha, 0, 0, 0.0, False, mock)
-            store.save_result(sha, model.name, PROMPT_VERSION, max_side, "api_error", None,
+            store.save_result(sha, model.name, pv, max_side, "api_error", None,
                               None, str(e), 0, 0, 0.0, None)
             if "HTTP 401" in str(e) or "HTTP 403" in str(e):
                 stop.set()
@@ -165,4 +187,6 @@ def run_recognition(photos, model: ModelProfile, settings: Settings, rules: Cate
     except KeyboardInterrupt:
         stop.set()
         rep.stopped_reason = "用户中断（已完成的结果已保存，重新运行会自动跳过）"
+    if stop.is_set() and not rep.stopped_reason:
+        rep.stopped_reason = "已按要求停止（已完成的结果已保存，再次开始会自动跳过）"
     return rep

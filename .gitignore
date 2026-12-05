@@ -7,3 +7,6 @@ config/settings.yaml
 *.log
 .env
 *.zip
+结果包/
+build/
+dist/

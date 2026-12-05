@@ -1,0 +1,144 @@
+"""V0.1 图形界面流程相关测试（自动生成分类、测试流程、推荐方案、窗口冒烟测试）。"""
+import os
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+from photo_sorter.catgen import clean_name, merge_new_folders, rules_from_folders  # noqa: E402
+from photo_sorter.config import load_categories, load_settings  # noqa: E402
+from photo_sorter.prompt import prompt_key  # noqa: E402
+from photo_sorter.v01_flow import V01Project, _ratio, stratified_sample  # noqa: E402
+from synthetic import make_dataset  # noqa: E402
+
+
+@pytest.fixture
+def settings(tmp_path):
+    raw = yaml.safe_load((ROOT / "config/settings.example.yaml").read_text(encoding="utf-8"))
+    raw["work_dir"] = str(tmp_path / "work")
+    sp = tmp_path / "settings.yaml"
+    sp.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+    return load_settings(sp)
+
+
+def test_clean_name():
+    assert clean_name("03-混凝土浇筑") == "混凝土浇筑"
+    assert clean_name("1.基坑开挖") == "基坑开挖"
+    assert clean_name("2026") == "2026"
+
+
+def test_rules_from_folders():
+    lib = load_categories()
+    rules = rules_from_folders(Counter({"03-混凝土浇筑": 5, "养护": 3, "怪名字": 2, "其他": 1}), lib)
+    names = rules.names
+    assert "混凝土浇筑" in names and "养护" in names and "怪名字" in names
+    assert rules.canonical("03-混凝土浇筑") == "混凝土浇筑"
+    hint = next(c.hint for c in rules.categories if c.name == "养护")
+    assert "养护" in hint or "覆盖" in hint            # 从内置库补全要点
+    assert rules.fallback_category == "其他"            # 沿用用户自己的兜底文件夹
+    assert rules.non_construction_category == "非施工照片"
+    added = merge_new_folders(rules, Counter({"养护": 3, "新工序": 2}), lib)
+    assert added == ["新工序"]
+
+
+def test_prompt_key_changes_with_hints():
+    lib = load_categories()
+    rules = rules_from_folders(Counter({"基坑开挖": 1}), lib)
+    k1 = prompt_key(rules)
+    rules.categories[0].hint = "改过的要点"
+    assert prompt_key(rules) != k1
+
+
+def test_ratio_and_sample():
+    assert _ratio("18/22 = 81.8%") == pytest.approx(18 / 22)
+    assert _ratio("—") is None
+    photos = [{"label_category": c} for c in "aaaaabbc"]
+    s = stratified_sample(photos, 3)
+    assert sorted(p["label_category"] for p in s) == ["a", "b", "c"]
+
+
+def test_flow_end_to_end(settings, tmp_path, monkeypatch):
+    monkeypatch.setattr("photo_sorter.v01_flow.app_dir", lambda: tmp_path)
+    d = make_dataset(tmp_path / "样本", per_cat=6)
+    pr = V01Project(d, settings, mock=True)
+    s = pr.scan()
+    assert s.labeled == s.total and s.unreadable == 1
+    assert pr.rules_path.exists()
+    e = pr.estimate_plan("compare")
+    assert e["calls"] > 0 and e["cost"] > 0
+    pr.run_plan("trial", progress=lambda m: None)
+    pr.run_plan("compare", progress=lambda m: None)
+    r = pr.results("dev")
+    assert r["schemes"] == ["plus", "flash", "flash+max"]
+    assert pr.recommend("dev") in r["schemes"]
+    pr.run_plan("final", "plus", progress=lambda m: None)
+    assert pr.results("holdout")["schemes"] == ["plus"]
+    # 修改要点 → 新提示词 → 需重新识别
+    pr.update_hints({"养护": "新要点"})
+    assert pr.estimate_plan("trial")["calls"] > 0
+    z = pr.export_bundle()
+    import zipfile
+    names = zipfile.ZipFile(z).namelist()
+    assert "说明.json" in names and "categories.yaml" in names
+    assert not any(n.lower().endswith((".jpg", ".png", ".heic")) for n in names)  # 不含照片
+    # 再次打开同一文件夹沿用之前的分类规则与结果
+    pr.close()
+    pr2 = V01Project(d, settings, mock=True)
+    assert next(c.hint for c in pr2.rules.categories if c.name == "养护") == "新要点"
+    pr2.close()
+
+
+def test_flow_stop(settings, tmp_path):
+    import threading
+    d = make_dataset(tmp_path / "样本", per_cat=6)
+    pr = V01Project(d, settings, mock=True)
+    pr.scan()
+    ev = threading.Event()
+    ev.set()
+    r = pr.run_plan("compare", progress=lambda m: None, stop_event=ev)
+    assert r["stopped"]
+    assert pr.results("dev") is None
+    pr.close()
+
+
+def test_gui_smoke(settings, tmp_path, monkeypatch):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    import photo_sorter.gui_v01 as g
+    monkeypatch.setattr(g, "load_settings", lambda: settings)
+    monkeypatch.setattr("photo_sorter.v01_flow.app_dir", lambda: tmp_path)
+    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: None))
+    errors = []
+    monkeypatch.setattr(QMessageBox, "critical", staticmethod(lambda *a, **k: errors.append(a)))
+    monkeypatch.setattr(g.QDesktopServices, "openUrl", staticmethod(lambda *a: True))
+    app = QApplication.instance() or QApplication([])
+    w = g.MainWindow(mock=True)
+    d = make_dataset(tmp_path / "样本", per_cat=4)
+
+    def wait():
+        t = time.time()
+        while w.is_busy() or time.time() - t < 0.2:
+            app.processEvents()
+            time.sleep(0.02)
+            assert time.time() - t < 60
+        app.processEvents()
+
+    w.open_folder(d)
+    wait()
+    assert w.tbl_cats.rowCount() >= 5
+    w.plan_radios["compare"].setChecked(True)
+    w.start_plan()
+    wait()
+    assert w.tbl_res.rowCount() == 3 and "推荐方案" in w.lbl_reco.text()
+    w.export_bundle()
+    wait()
+    assert not errors
+    w.close()

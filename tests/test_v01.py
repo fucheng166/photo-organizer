@@ -161,8 +161,9 @@ def test_end_to_end_mock(env):
                            progress=lambda *a: None)
     assert rep2.done == 0 and rep2.skipped_cached == n_unique
     assert store.month_spent() == 0  # 模拟调用不计入真实预算
+    from photo_sorter.prompt import prompt_key
     out = evaluate(store, "t", model.name, settings.image["max_side"],
-                   settings.work_dir / "reports")
+                   settings.work_dir / "reports", pv=prompt_key(rules))
     assert out["xlsx"].exists() and out["md"].exists()
     assert out["summary"]["全部"]["已识别"] == len(photos)
     assert snapshot(d) == before
@@ -222,7 +223,8 @@ def test_compare_common_subset(env):
     q = lambda *a: None
     run_recognition(photos, settings.model("flash"), settings, rules, store, client, True, q)
     run_recognition(photos[:8], settings.model("plus"), settings, rules, store, client, True, q)
-    r = compare(store, "t", settings.work_dir / "reports")
+    from photo_sorter.prompt import prompt_key
+    r = compare(store, "t", settings.work_dir / "reports", pv=prompt_key(rules))
     assert len(r["rows"]) == 2
     labeled8 = {p["rel_path"] for p in photos[:8] if p["label_category"]}
     assert r["n_common"] == len(labeled8)      # 只在两方案共同识别的照片上对比

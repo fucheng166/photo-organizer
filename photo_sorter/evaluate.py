@@ -10,7 +10,6 @@ from pathlib import Path
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 
-from .prompt import PROMPT_VERSION
 from .store import Store
 
 
@@ -60,7 +59,7 @@ def field_match(kind: str, truth, pred) -> bool:
 # ---------- 评估 ----------
 
 def _rows(store: Store, dataset: str, model: str, max_side: int,
-          review_model: str | None = None):
+          review_model: str | None = None, *, pv: str):
     """取照片及识别结果。指定 review_model 时，有复核结果的照片以复核结果为准，
     费用为两轮之和（用于评估“低成本模型首轮 + 强模型复核”策略）。"""
     q = """SELECT p.*, r.status, r.result_json, r.error, r.input_tokens, r.output_tokens,
@@ -68,11 +67,11 @@ def _rows(store: Store, dataset: str, model: str, max_side: int,
            FROM photos p LEFT JOIN results r
              ON r.sha256=p.sha256 AND r.model=? AND r.prompt_version=? AND r.max_side=?
            WHERE p.dataset=? ORDER BY p.rel_path"""
-    base = [dict(r) for r in store.conn.execute(q, (model, PROMPT_VERSION, max_side, dataset))]
+    base = [dict(r) for r in store.conn.execute(q, (model, pv, max_side, dataset))]
     if not review_model:
         return base
     rev = {r["rel_path"]: dict(r) for r in
-           store.conn.execute(q, (review_model, PROMPT_VERSION, max_side, dataset))}
+           store.conn.execute(q, (review_model, pv, max_side, dataset))}
     out = []
     for b in base:
         v = rev.get(b["rel_path"])
@@ -90,9 +89,10 @@ def _acc(n_ok, n):
 
 
 def analyze(store: Store, dataset: str, model: str, max_side: int,
-            review_model: str | None = None, only_paths: set[str] | None = None) -> dict:
+            review_model: str | None = None, only_paths: set[str] | None = None, *,
+            pv: str) -> dict:
     """计算评估指标（不写文件）。only_paths 用于多方案对比时限定在同一批照片上。"""
-    rows = _rows(store, dataset, model, max_side, review_model)
+    rows = _rows(store, dataset, model, max_side, review_model, pv=pv)
     if only_paths is not None:
         rows = [r for r in rows if r["rel_path"] in only_paths]
     details = []
@@ -179,12 +179,12 @@ def analyze(store: Store, dataset: str, model: str, max_side: int,
 
 
 def evaluate(store: Store, dataset: str, model: str, max_side: int, out_dir: Path,
-             review_model: str | None = None) -> dict:
-    a = analyze(store, dataset, model, max_side, review_model)
+             review_model: str | None = None, *, pv: str) -> dict:
+    a = analyze(store, dataset, model, max_side, review_model, pv=pv)
     summary, cost_info = a["summary"], a["cost"]
     per_class, confusion, details = a["per_class"], a["confusion"], a["details"]
     out_dir.mkdir(parents=True, exist_ok=True)
-    tag = f"{dataset}_{model}{'+' + review_model if review_model else ''}_{max_side}px_{PROMPT_VERSION}"
+    tag = f"{dataset}_{model}{'+' + review_model if review_model else ''}_{max_side}px_{pv}"
     xlsx = out_dir / f"评估报告_{tag}.xlsx"
     _write_xlsx(xlsx, summary, cost_info, per_class, confusion, details)
     md = out_dir / f"评估摘要_{tag}.md"
@@ -275,17 +275,17 @@ def _write_md(path, tag, summary, cost_info, per_class, confusion):
 
 # ---------- 多方案对比 ----------
 
-def list_runs(store: Store, dataset: str) -> list[tuple[str, int]]:
+def list_runs(store: Store, dataset: str, *, pv: str) -> list[tuple[str, int]]:
     """数据集中已有识别结果的（模型, 上传分辨率）组合（仅当前提示词版本）。"""
     q = """SELECT r.model, r.max_side, COUNT(DISTINCT p.rel_path) n
            FROM photos p JOIN results r ON r.sha256=p.sha256
            WHERE p.dataset=? AND r.prompt_version=? AND r.status='ok'
            GROUP BY r.model, r.max_side ORDER BY r.model, r.max_side"""
-    return [(r[0], r[1]) for r in store.conn.execute(q, (dataset, PROMPT_VERSION))]
+    return [(r[0], r[1]) for r in store.conn.execute(q, (dataset, pv))]
 
 
-def _ok_paths(store, dataset, model, max_side):
-    return {r["rel_path"] for r in _rows(store, dataset, model, max_side)
+def _ok_paths(store, dataset, model, max_side, pv):
+    return {r["rel_path"] for r in _rows(store, dataset, model, max_side, pv=pv)
             if r["status"] == "ok" and r["label_category"]}
 
 
@@ -295,15 +295,15 @@ COMPARE_KEYS = ["主分类准确率", "主或辅助标签命中率", "需复核�
 
 def compare(store: Store, dataset: str, out_dir: Path,
             combos: list[tuple[str, int, str | None]] | None = None,
-            split: str | None = None) -> dict:
+            split: str | None = None, *, pv: str) -> dict:
     """在所有方案都识别过的同一批照片上对比各（模型, 分辨率[, 复核模型]）方案。"""
     if combos is None:
-        combos = [(m, s, None) for m, s in list_runs(store, dataset)]
+        combos = [(m, s, None) for m, s in list_runs(store, dataset, pv=pv)]
     if not combos:
         raise ValueError("该数据集还没有识别结果")
     common = None
     for m, s, rv in combos:
-        ps = _ok_paths(store, dataset, m, s)
+        ps = _ok_paths(store, dataset, m, s, pv)
         common = ps if common is None else common & ps
     if split:
         sp = {r["rel_path"] for r in store.photos(dataset, split)}
@@ -311,7 +311,7 @@ def compare(store: Store, dataset: str, out_dir: Path,
     col = {"dev": "调试集dev", "holdout": "独立验证集holdout"}.get(split, "全部")
     rows = []
     for m, s, rv in combos:
-        a = analyze(store, dataset, m, s, rv, only_paths=common)
+        a = analyze(store, dataset, m, s, rv, only_paths=common, pv=pv)
         sm, c = a["summary"][col], a["cost"]
         name = f"{m}{'+' + rv if rv else ''} @{s}px"
         rows.append([name] + [sm[k] for k in COMPARE_KEYS]
@@ -319,9 +319,9 @@ def compare(store: Store, dataset: str, out_dir: Path,
     head = ["方案"] + COMPARE_KEYS + ["平均每张费用(元)", "每千张费用(元)", "平均耗时(秒)"]
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    tag = f"{dataset}_{split or 'all'}_{PROMPT_VERSION}"
+    tag = f"{dataset}_{split or 'all'}_{pv}"
     md = out_dir / f"方案对比_{tag}.md"
-    L = [f"# 方案对比：{dataset}（{col}，提示词 {PROMPT_VERSION}）", "",
+    L = [f"# 方案对比：{dataset}（{col}，提示词 {pv}）", "",
          f"对比照片数（所有方案都识别成功且有人工分类）：{len(common)}", "",
          "| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     L += ["| " + " | ".join(str(x) for x in r) + " |" for r in rows]

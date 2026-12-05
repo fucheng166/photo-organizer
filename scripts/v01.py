@@ -26,8 +26,9 @@ from photo_sorter.config import load_categories, load_settings  # noqa: E402
 from photo_sorter.dataset import export_label_template, import_labels, scan_dataset  # noqa: E402
 from photo_sorter.evaluate import compare, evaluate  # noqa: E402
 from photo_sorter.imageprep import prepare_image  # noqa: E402
-from photo_sorter.prompt import PROMPT_VERSION, build_messages  # noqa: E402
-from photo_sorter.runner import estimate, make_client, run_recognition  # noqa: E402
+from photo_sorter.prompt import build_messages, prompt_key  # noqa: E402
+from photo_sorter.runner import (estimate, make_client, run_recognition,  # noqa: E402
+                                 select_for_review)
 from photo_sorter.store import Store  # noqa: E402
 from photo_sorter.vlm import extract_json, normalize_result  # noqa: E402
 
@@ -113,7 +114,7 @@ def cmd_estimate(args):
     model = settings.model(args.model)
     photos = select(store, args)
     e = estimate(photos, model, settings, rules, store)
-    print(f"模型 {model.name}，上传最长边 {settings.image['max_side']}px，提示词 {PROMPT_VERSION}")
+    print(f"模型 {model.name}，上传最长边 {settings.image['max_side']}px，提示词 {prompt_key(rules)}")
     print(f"照片 {e.total} 张，已缓存 {e.cached}，需调用 {e.to_call}")
     print(f"预估输入 {e.input_tokens} tokens，输出 {e.output_tokens} tokens，"
           f"预估费用约 {e.cost:.4f} 元（价格以配置为准，请先核实）")
@@ -165,18 +166,7 @@ def cmd_escalate(args):
     settings, rules, store = ctx(args)
     src = settings.model(args.src)
     dst = settings.model(args.dst or settings.raw.get("review_model"))
-    max_side = settings.image["max_side"]
-    picked = []
-    for p in select(store, args):
-        r = store.get_result(p["sha256"], src.name, PROMPT_VERSION, max_side)
-        if r is None:
-            continue
-        if r["status"] != "ok":
-            picked.append(p)
-            continue
-        res = json.loads(r["result_json"])
-        if res["need_review"] or res["conflict"]:
-            picked.append(p)
+    picked = select_for_review(select(store, args), src, settings, rules, store)
     print(f"首轮 {src.name} 中需复核 {len(picked)} 张，交给 {dst.name}")
     if picked:
         _run(args, picked, dst, settings, rules, store)
@@ -187,7 +177,8 @@ def cmd_report(args):
     model = settings.model(args.model)
     out = settings.work_dir / "reports"
     rev = settings.model(args.review_model).name if args.review_model else None
-    r = evaluate(store, args.name, model.name, settings.image["max_side"], out, rev)
+    r = evaluate(store, args.name, model.name, settings.image["max_side"], out, rev,
+                 pv=prompt_key(rules))
     print(r["md"].read_text(encoding="utf-8"))
     print(f"Excel 明细：{r['xlsx']}")
 
@@ -203,7 +194,8 @@ def cmd_compare(args):
             mk, _, side = head.partition("@")
             combos.append((settings.model(mk).name, int(side or settings.image["max_side"]),
                            settings.model(rv).name if rv else None))
-    r = compare(store, args.name, settings.work_dir / "reports", combos, args.split)
+    r = compare(store, args.name, settings.work_dir / "reports", combos, args.split,
+                pv=prompt_key(rules))
     print(r["md"].read_text(encoding="utf-8"))
     print(f"Excel：{r['xlsx']}")
 
