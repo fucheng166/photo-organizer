@@ -166,6 +166,11 @@ class MainWindow(QMainWindow):
         small = [c[0] for c in s.categories if 0 < c[1] < 5]
         if small:
             tips.append("⚠ 这些分类照片少于 5 张，结果不稳定：" + "、".join(small))
+        n_lab = self.project.labeled_category_count()
+        if n_lab < 2:
+            tips.insert(0, "<span style='color:#cf222e;font-weight:bold'>⚠ 照片没有按工序分文件夹"
+                        f"（只找到 {n_lab} 个分类文件夹，“默认/未分类”这类文件夹不算），"
+                        "测试算不出准确率。请先挑 50～100 张按工序放进不同文件夹，文件夹名就是正确答案。</span>")
         tips.append("“非施工照片”“其他施工影像”是软件自动加的兜底分类。")
         self.lbl_scan.setText("<br>".join(tips))
         self.tbl_cats.setRowCount(0)
@@ -335,6 +340,14 @@ class MainWindow(QMainWindow):
     def _refresh_estimate(self):
         if not self.project or not self.project.rules:
             self.lbl_est.setText("请先完成 ①。")
+            return
+        n_lab = self.project.labeled_category_count()
+        if n_lab < 2 and QMessageBox.question(
+                self, "照片没有按工序分好",
+                f"这批照片只有 {n_lab} 个人工分类文件夹（例如全部在“默认(不归类)”里），"
+                "软件不知道每张照片的正确工序，所以算不出准确率，测试结果只能看看 AI 怎么判的。\n\n"
+                "要比较模型，请先挑 50～100 张，按工序放进不同的文件夹（文件夹名就是正确答案）再测试。\n\n"
+                "仍然继续吗？") != QMessageBox.Yes:
             return
         plan, scheme = self.current_plan()
         e = self.project.estimate_plan(plan, scheme)

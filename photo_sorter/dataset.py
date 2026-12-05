@@ -50,6 +50,9 @@ def scan_dataset(root: Path, dataset: str, rules: CategoryRules, store: Store,
         elif dirs:
             labels["category"] = dirs[-1]
         folder = labels["category"]
+        from .catgen import is_unlabeled_folder
+        if is_unlabeled_folder(folder):          # 如水印相机导出的“默认(不归类)”
+            folder = None
         canonical = rules.canonical(folder)
         if folder and not canonical:
             unknown[folder] += 1

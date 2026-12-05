@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 import uuid
@@ -53,6 +54,10 @@ def estimate(photos, model: ModelProfile, settings: Settings, rules: CategoryRul
     max_side = settings.image["max_side"]
     pv = spec.key
     out_est = settings.budget["est_output_tokens"]
+    # 用该模型最近的实际输出量校准（带“深度思考”的模型输出 Token 远多于预设值）
+    hist = store.avg_output_tokens(model.name)
+    if hist:
+        out_est = max(out_est, int(hist))
     text_tok = spec.text_tokens
     cached = 0
     in_tok = 0
@@ -171,7 +176,9 @@ def run_recognition(photos, model: ModelProfile, settings: Settings,
                 result = spec.parse(resp.content)
                 status, err = "ok", None
             except (json.JSONDecodeError, ValueError, AttributeError, TypeError, KeyError) as e:
-                result, status, err = None, "parse_error", f"{type(e).__name__}: {e}"
+                head = re.sub(r"\s+", " ", resp.content or "")[:200]
+                result, status, err = (None, "parse_error",
+                                       f"{type(e).__name__}: {e}；模型原始输出开头：{head}")
             store.save_result(sha, model.name, pv, max_side, status, resp.content,
                               result, err, in_tok, out_tok, cost, resp.latency_s)
             return status, p["rel_path"], err

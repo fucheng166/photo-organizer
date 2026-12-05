@@ -260,7 +260,10 @@ def _write_xlsx(path, summary, cost_info, per_class, confusion, details):
 
 
 def _write_md(path, tag, summary, cost_info, per_class, confusion):
-    L = [f"# V0.1 识别评估摘要：{tag}", "", "## 准确率", "",
+    n_truth = sum(1 for c in per_class.values() if c["n"])
+    warn = ([f"> ⚠ 只有 {n_truth} 个人工分类（照片没有按工序分文件夹），下面的准确率没有参考意义。", ""]
+            if n_truth < 2 else [])
+    L = [f"# V0.1 识别评估摘要：{tag}", ""] + warn + ["## 准确率", "",
          "| 指标 | " + " | ".join(summary) + " |", "|---|" + "---|" * len(summary)]
     for k in next(iter(summary.values())):
         L.append(f"| {k} | " + " | ".join(str(summary[s][k]) for s in summary) + " |")

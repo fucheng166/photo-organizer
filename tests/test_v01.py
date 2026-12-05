@@ -345,3 +345,28 @@ def test_json_mode_400_falls_back_once():
     with pytest.raises(ApiError):
         c.chat(m, [{"role": "user", "content": "x"}])
     assert len(bodies) == 1
+
+
+# ---------- 用户实测（v0.2.7 结果包）：照片全部在“默认(不归类)”文件夹 ----------
+
+def test_unlabeled_folder_and_calibration(tmp_path):
+    from photo_sorter.catgen import count_label_folders, is_unlabeled_folder
+    assert is_unlabeled_folder("默认(不归类)") and is_unlabeled_folder("未分类")
+    assert not is_unlabeled_folder("基坑开挖") and not is_unlabeled_folder("")
+    for i, d in enumerate(["默认(不归类)", "默认(不归类)", "基坑开挖"]):
+        p = tmp_path / "照片" / d / f"{i}.jpg"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (64, 48), (i * 40, 90, 90)).save(p)
+    c = count_label_folders(tmp_path / "照片")
+    assert c[""] == 2 and c["基坑开挖"] == 1 and "默认(不归类)" not in c
+
+    st = Store(tmp_path / "s.db")
+    assert st.avg_output_tokens("m") is None
+    for _ in range(6):
+        st.log_call("t", "m", "x", 1000, 4000, 0.01, True)
+    assert st.avg_output_tokens("m") == 4000
+    # 解析失败的错误信息带上模型原始输出开头，便于下次结果包分析
+    st.save_result("s1", "m", "pv", 1280, "parse_error", '["吊装施工", "其他"]', None, "旧", 1, 1, 0, 1)
+    assert st.reparse("pv", lambda raw: extract_json(raw)) == 1
+    err = st.get_result("s1", "m", "pv", 1280)["error"]
+    assert "吊装施工" in err and "原始输出" in err

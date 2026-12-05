@@ -1,6 +1,8 @@
 """根据用户已分类的文件夹自动生成分类规则，用户无需手写配置文件。"""
 from __future__ import annotations
 
+import re
+
 from collections import Counter
 from pathlib import Path
 
@@ -19,13 +21,22 @@ def clean_name(folder: str) -> str:
     return s or folder.strip()
 
 
+# 水印相机/相册导出时的“未分类”文件夹，不能当作人工分类
+_UNLABELED = re.compile(r"默认|未分类|不归类|未归类|待分类|未整理|unsorted|uncategori[sz]ed", re.I)
+
+
+def is_unlabeled_folder(name: str | None) -> bool:
+    return bool(name) and bool(_UNLABELED.search(name))
+
+
 def count_label_folders(root: Path) -> Counter:
     """统计每个分类文件夹（照片的直接上级文件夹）中的照片数。"""
     root = Path(root)
     c = Counter()
     for p in iter_images(root):
         rel = p.relative_to(root)
-        c[rel.parts[-2] if len(rel.parts) > 1 else ""] += 1
+        folder = rel.parts[-2] if len(rel.parts) > 1 else ""
+        c["" if is_unlabeled_folder(folder) else folder] += 1
     return c
 
 

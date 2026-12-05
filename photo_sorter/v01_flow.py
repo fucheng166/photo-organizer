@@ -162,6 +162,15 @@ class V01Project:
         log.info("扫描 %s：%s 张，%s 个分类", self.root, summ.total, len(self.rules.categories))
         return summ
 
+    def labeled_category_count(self) -> int:
+        """有人工分类照片的分类数（不含两个兜底分类）。少于 2 个时无法评估准确率。"""
+        if self.rules is None:
+            return 0
+        skip = {self.rules.fallback_category, self.rules.non_construction_category}
+        cats = {p["label_category"] for p in self.store.photos(self.name)
+                if p["label_category"] and p["label_category"] not in skip}
+        return len(cats)
+
     def update_hints(self, hints: dict[str, str], project_name: str | None = None):
         for c in self.rules.categories:
             if c.name in hints:
