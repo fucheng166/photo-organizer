@@ -59,7 +59,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Continue"
           $assets = gh release view "v$env:VER" --json assets -q ".assets[].name" 2>$null
-          foreach ($a in $assets) { if ($a) { gh release delete-asset "v$env:VER" "$a" -y } }
+          foreach ($a in $assets) { if ($a) { gh release delete-asset -y -- "v$env:VER" "$a" } }
           exit 0
 
       - name: 发布到 Releases（按版本号自动创建或更新）
