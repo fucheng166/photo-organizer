@@ -30,6 +30,7 @@ from .imageprep import IMAGE_EXTS, read_exif, sha256_file
 from .runner import estimate, make_client, run_recognition
 from .store import Store
 from .tree import REVIEW_DIR, ArchiveTree, _clean_dirname
+from .tree import process_key as _pk
 
 log = logging.getLogger("photo_sorter")
 
@@ -367,7 +368,12 @@ class Organizer:
             if res.rel_dir is None:
                 decision = REVIEW
             elif res.status == "new_folder":
-                decision = CONFIRM
+                # 只是在已有位置下新建一个“词表里已有的工序”文件夹 → 常规情况，直接可归档；
+                # 新位置、新大类或词表外的工序 → 需人工确认
+                vocab = {_pk(x) for x in self.tree.processes(it.category, it.sub_part)
+                         + self.tree.processes(it.category, it.sub_part, it.location)}
+                only_proc = (res.new_dirs == [res.rel_dir] and _pk(it.process) in vocab)
+                decision = READY if only_proc else CONFIRM
             elif res.status == "ok":
                 decision = READY
             else:
@@ -375,6 +381,7 @@ class Organizer:
             if not it.user_edited:
                 if ai and not ai.get("is_construction", True):
                     decision, notes = REVIEW, notes + ["AI 判断不是施工照片"]
+                ai = ai or {}
                 if ai.get("conflict"):
                     notes.append("水印与画面不一致")
                     decision = CONFIRM if decision == READY else decision

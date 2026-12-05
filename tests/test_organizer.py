@@ -47,6 +47,8 @@ TRUTH = {
     "a4.jpg": ("集电线路", "A线NA12", None, "基础浇筑", "2026-12-03"),
     "a5.jpg": ("集电线路", "NA40", None, "基础开挖", "2026-12-03"),          # 新塔号 → 需确认
     "a6.jpg": ("道路工程", "6号线", None, "挡土墙施工", None),               # 无日期
+    "a8.jpg": ("风力发电机组", "WN05", None, "拆模", "2026-12-05"),          # 词表内新工序文件夹 → 直接可归档
+    "a9.jpg": ("风力发电机组", "WN05", None, "奇怪工序", "2026-12-05"),      # 词表外工序 → 需确认
     "a7.jpg": ("风力发电机组", None, None, "基础浇筑", "2026-12-04"),        # 无位置 → 复核
 }
 
@@ -120,6 +122,8 @@ def test_full_flow(env):
     assert it["a5.jpg"].decision == CONFIRM and it["a5.jpg"].target_dir == "集电线路/A线/NA40/基础开挖"
     assert it["a6.jpg"].new_name == "6号线_挡土墙施工_日期不详_001.jpg"
     assert it["a7.jpg"].decision == REVIEW
+    assert it["a8.jpg"].decision == READY and it["a8.jpg"].target_dir == "风力发电机组/WN05/拆模"
+    assert it["a9.jpg"].decision == CONFIRM
     assert it["已归档.jpg"].decision == SKIP and it["a1_copy.jpg"].decision == SKIP
 
     # 人工给无位置的照片指定位置 → 可归档
@@ -132,12 +136,13 @@ def test_full_flow(env):
 
     res = org.archive(progress=lambda m: None)
     assert res["errors"] == []
-    assert res["archived"] == 6            # a1 a2 a3 a4 a6 a7；a5 需确认 → 复核区
-    assert res["review"] == 1
+    assert res["archived"] == 7            # a1 a2 a3 a4 a6 a7 a8；a5 a9 需确认 → 复核区
+    assert res["review"] == 2
     assert (archive / "风力发电机组/WN05/塔筒吊装/WN05_塔筒吊装_20261201_002.jpg").exists()
     assert (archive / "风力发电机组/WN06/基础浇筑").is_dir()
     rv = list((archive / "人工复核区").rglob("*.jpg"))
-    assert [p.name for p in rv] == ["a5.jpg"]
+    assert sorted(p.name for p in rv) == ["a5.jpg", "a9.jpg"]
+    assert (archive / "风力发电机组/WN05/拆模/WN05_拆模_20261205_001.jpg").exists()
     assert (archive / "_整理记录/影像台账.xlsx").exists()
     assert snapshot(src) == before_src     # 原照片未被改动
     assert all(x.decision in (DONE, SKIP) for x in org.items)
@@ -145,12 +150,13 @@ def test_full_flow(env):
     # 再次添加同一批照片 → 全部识别为已归档
     org.clear()
     st = org.add_sources([src], progress=lambda m: None)
-    assert st["dup_archive"] >= 7
+    assert st["dup_archive"] >= 9
 
     # 撤销上一批
     existing = archive / "风力发电机组/WN05/塔筒吊装/WN05_塔筒吊装_20261201_001.jpg"
     u = org.undo_last()
-    assert u["removed"] == 7 and u["kept"] == 0
+    assert u["removed"] == 9 and u["kept"] == 0
+    assert not (archive / "风力发电机组/WN05/拆模").exists()          # 本批新建的文件夹已删除
     assert existing.exists()                                        # 原有照片不受影响
     assert not (archive / "风力发电机组/WN05/塔筒吊装/WN05_塔筒吊装_20261201_002.jpg").exists()
     assert not list((archive / "人工复核区").glob("*"))              # 本批新建的空文件夹已删除

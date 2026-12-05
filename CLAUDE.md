@@ -15,7 +15,8 @@
 - 用户通过“导出结果包”把测试结果发回给 Claude；分析结果包时注意其中不含照片。
 
 ## 当前阶段
-- 见 `docs/开发进度.md`。阶段顺序：V0.1 识别验证 → V1.0 基础可用 → V1.1 管理完善 → V2.0 台账联动。
+- 见 `docs/开发进度.md`。阶段顺序：V0.1 识别验证 → V0.2 整理归档（用户的核心需求：把下载的杂乱照片识别、改名、复制归档到已建好的目录树）→ V1.0 基础可用 → V1.1 管理完善 → V2.0 台账联动。
+- 归档目录树以用户的实际目录为准（如 888工序见证照片），业主工序要求见 `config/业主工序要求.yaml`，命名和目录尽量向业主要求靠齐。
 - 不跨阶段开发。不擅自增加需求文档以外的功能，不过度设计。
 
 ## 硬性规则（必须遵守）
@@ -36,10 +37,10 @@
 
 ## 技术约定
 - Python 3.10+（开发环境 3.13）；依赖见 `requirements.txt`，新增依赖需说明理由。
-- 目录：`photo_sorter/` 核心库（`gui_v01.py` 界面，`v01_flow.py` 测试流程），`run_app.py` 界面入口，`scripts/` 开发用命令行，`config/` 配置样例，`packaging/` 打包配置，`tests/` 测试，`data/`（git 忽略）运行数据。
+- 目录：`photo_sorter/` 核心库（`gui_main.py` 整理归档主窗口，`organizer.py` 整理归档流程，`tree.py` 目录树匹配，`archive_prompt.py` 归档提示词；`gui_v01.py`/`v01_flow.py` 为 V0.1 识别测试），`run_app.py` 界面入口，`scripts/` 开发用命令行，`config/` 配置样例，`packaging/` 打包配置，`tests/` 测试，`data/`（git 忽略）运行数据。
 - 发布：推送 main 触发 GitHub Actions（Windows 上测试 + PyInstaller 打包），并按 `photo_sorter/__init__.py` 的版本号自动创建/更新 Releases（同版本号会覆盖文件）。发新版前先改版本号。本环境无法直接推送 git 标签。
 - 界面改动后用 `QT_QPA_PLATFORM=offscreen` 截图检查。
 - 本地数据库 SQLite；配置 YAML；HTTP 用 httpx；图片 Pillow + pillow-heif。
 - 代码注释与文档用中文；标识符用英文。
-- 提示词有版本号（`PROMPT_VERSION`），修改提示词模板必须升版本号；分类规则变化已自动纳入缓存键。
+- 提示词有版本号（`PROMPT_VERSION`；归档提示词为 `ARCHIVE_PROMPT_VERSION`），修改提示词模板必须升版本号；分类规则变化已自动纳入缓存键。
 - 价格表在配置文件中，需用户按阿里云官方价格页核实后使用。

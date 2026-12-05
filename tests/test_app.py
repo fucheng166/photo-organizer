@@ -142,3 +142,65 @@ def test_gui_smoke(settings, tmp_path, monkeypatch):
     wait()
     assert not errors
     w.close()
+
+
+def test_gui_main_smoke(settings, tmp_path, monkeypatch):
+    """整理归档主窗口：打开归档目录 → 添加照片 → 识别（模拟）→ 批量修改 → 归档 → 撤销。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    import photo_sorter.gui_main as g
+    from test_organizer import _img, make_archive
+    monkeypatch.setattr(g, "load_settings", lambda: settings)
+    monkeypatch.setattr("photo_sorter.organizer.load_settings", lambda: settings)
+    ini = str(tmp_path / "qs.ini")
+    monkeypatch.setattr(g, "QSettings", lambda *a: QSettings(ini, QSettings.IniFormat))
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.Yes))
+    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: None))
+    errors = []
+    monkeypatch.setattr(QMessageBox, "critical", staticmethod(lambda *a, **k: errors.append(a)))
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a, **k: errors.append(a)))
+    monkeypatch.setattr(g.QDesktopServices, "openUrl", staticmethod(lambda *a: True))
+
+    arch = make_archive(tmp_path / "888工序见证照片")
+    before = sum(1 for _ in arch.rglob("*.jpg"))
+    src = tmp_path / "下载"
+    for i in range(6):
+        _img(src / f"微信图片_{i:03d}.jpg", i + 100)
+    app = QApplication.instance() or QApplication([])
+    w = g.MainWindow(mock=True)
+
+    def wait():
+        t = time.time()
+        while w.is_busy() or time.time() - t < 0.2:
+            app.processEvents()
+            time.sleep(0.02)
+            assert time.time() - t < 60
+        app.processEvents()
+
+    w.open_archive(arch)
+    wait()
+    assert "风力发电机组" in w.lbl_tree.text()
+    w._add([src])
+    wait()
+    w.start_recognize()
+    wait()
+    assert w.table.rowCount() == 6
+    w.table.selectRow(0)
+    w.ed_cat.setCurrentText("风力发电机组")
+    w.ed_loc.setCurrentText("WN05")
+    w.ed_sub.setCurrentText("")
+    w.ed_proc.setCurrentText("塔筒吊装")
+    w.ed_date.setText("2026-12-05")
+    w.apply_edit()
+    w.do_archive()
+    wait()
+    assert (arch / "风力发电机组/WN05/塔筒吊装").exists()
+    assert sum(1 for _ in arch.rglob("*.jpg")) > before
+    w.do_undo()
+    wait()
+    assert sum(1 for _ in arch.rglob("*.jpg")) == before
+    assert len(list(src.glob("*.jpg"))) == 6          # 原图未动
+    assert not errors, errors
+    w.close()
