@@ -51,6 +51,17 @@ jobs:
           name: windows-app
           path: ${{ env.ZIP }}
 
+      - name: 清除同版本的旧发布文件
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $assets = gh release view "v$env:VER" --json assets -q ".assets[].name" 2>$null
+          foreach ($a in $assets) { if ($a) { gh release delete-asset "v$env:VER" "$a" -y } }
+          exit 0
+
       - name: 发布到 Releases（按版本号自动创建或更新）
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
